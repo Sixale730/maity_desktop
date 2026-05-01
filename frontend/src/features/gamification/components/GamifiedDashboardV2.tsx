@@ -1,5 +1,7 @@
 'use client';
 
+import { useMemo, useEffect } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import { useGamifiedDashboardDataV2 } from '../hooks/useGamifiedDashboardDataV2';
@@ -7,8 +9,9 @@ import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { RadarChartV2 } from './RadarChartV2';
 import { ProgressChartsSection } from './ProgressChartsSection';
+import { isFullAnalysis, type OmiConversation } from '@/features/conversations/services/conversations.service';
 import {
-  AreaChart, Area, ResponsiveContainer, YAxis,
+  AreaChart, Area, ResponsiveContainer, YAxis, XAxis, Tooltip,
 } from 'recharts';
 import {
   Zap, Flame, ArrowRight, ChevronRight,
@@ -16,10 +19,21 @@ import {
   TrendingUp, TrendingDown, Target,
 } from 'lucide-react';
 
-// Sparkline data for global score evolution
-const SCORE_SPARKLINE = [
-  { v: 38 }, { v: 42 }, { v: 47 }, { v: 45 }, { v: 50 }, { v: 55 },
-];
+// Extrae el score global normalizado a escala 0-100 desde cualquier shape:
+// V4 (calidad_global.puntaje, escala 0-100) o legacy (overall_score, escala 0-10).
+function extractGlobalScore(conv: OmiConversation): number | null {
+  const v4 = conv.communication_feedback_v4;
+  if (isFullAnalysis(v4)) {
+    const cg = (v4 as { calidad_global?: { puntaje?: number } }).calidad_global;
+    if (cg && typeof cg.puntaje === 'number') {
+      // Si viene ≤10 lo tratamos como escala 0-10, si no como 0-100 directo.
+      return cg.puntaje <= 10 ? cg.puntaje * 10 : cg.puntaje;
+    }
+  }
+  const legacy = conv.communication_feedback?.overall_score;
+  if (typeof legacy === 'number') return legacy * 10; // legacy es 0-10 → 0-100
+  return null;
+}
 
 // ============================================================================
 // REUSABLE COMPONENTS
@@ -103,6 +117,49 @@ export function GamifiedDashboardV2() {
 
   const firstName = maityUser?.first_name || 'Usuario';
 
+  // Trend de calificación global: últimas 10 conversaciones con score (V4 o legacy),
+  // ordenadas de izquierda (más antigua) a derecha (más reciente).
+  const globalScoreData = useMemo(() => {
+    return data.conversations
+      .map((c) => ({ conv: c, score: extractGlobalScore(c) }))
+      .filter((entry): entry is { conv: OmiConversation; score: number } => entry.score !== null)
+      .slice(0, 10)
+      .map(({ conv, score }) => {
+        const ts = conv.started_at || conv.created_at;
+        return {
+          fecha: new Date(ts).toLocaleDateString('es-MX', { day: 'numeric', month: 'short' }),
+          score: Math.max(0, Math.min(100, Math.round(score))),
+        };
+      })
+      .reverse();
+  }, [data.conversations]);
+
+  // === DIAG: log a Rust file logger (devtools no disponible) ===
+  useEffect(() => {
+    const sample = data.conversations.slice(0, 3).map((c) => {
+      const v4 = c.communication_feedback_v4 as unknown;
+      const v4Score =
+        v4 && typeof v4 === 'object' && 'calidad_global' in v4
+          ? (v4 as { calidad_global?: { puntaje?: number } }).calidad_global?.puntaje ?? null
+          : null;
+      const legacy = c.communication_feedback?.overall_score ?? null;
+      return { id: c.id?.slice(0, 8), v4Score, legacy };
+    });
+    const payload = {
+      conversations: data.conversations.length,
+      globalScoreData_length: globalScoreData.length,
+      globalScoreData_first: globalScoreData[0],
+      globalScoreData_last: globalScoreData[globalScoreData.length - 1],
+      score_today: data.score.today,
+      score_yesterday: data.score.yesterday,
+      sample_first_3: sample,
+    };
+    invoke('frontend_log', {
+      level: 'info',
+      message: `[DIAG GamifiedDashboardV2] ${JSON.stringify(payload)}`,
+    }).catch(() => {});
+  }, [data.conversations, globalScoreData, data.score]);
+
   const strongest = data.competencies.length > 0
     ? data.competencies.reduce((max, c) => c.value > max.value ? c : max, data.competencies[0])
     : { name: '—', value: 0, color: '#485df4' };
@@ -113,6 +170,7 @@ export function GamifiedDashboardV2() {
 
   return (
     <div className="max-w-[1500px] mx-auto p-6 pb-28 animate-in fade-in slide-in-from-bottom-4 duration-500">
+
 
       {/* ================================================================== */}
       {/* HEADER: Avatar + Greeting + Stats */}
@@ -183,23 +241,53 @@ export function GamifiedDashboardV2() {
               className="absolute inset-0 w-full h-full object-cover object-[center_30%] opacity-60 group-hover:opacity-70 group-hover:scale-105 transition-all duration-700"
             />
 
-            {/* Sparkline overlay */}
-            <div className="absolute inset-0 z-[11] flex items-end pointer-events-none opacity-[0.12]">
-              <div className="w-full h-[60%]">
+            {/* Trend de calificación global de últimas 10 conversaciones */}
+            {globalScoreData.length >= 2 && (
+              <div className="absolute left-0 right-0 bottom-[110px] z-[15] h-[180px] px-4 pointer-events-auto">
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={SCORE_SPARKLINE} margin={{ top: 0, right: 0, left: 0, bottom: 0 }}>
-                    <YAxis domain={[0, 100]} hide />
+                  <AreaChart
+                    data={globalScoreData}
+                    margin={{ top: 8, right: 8, left: 8, bottom: 18 }}
+                  >
                     <defs>
-                      <linearGradient id="sparklineGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#ff0050" stopOpacity={0.5} />
+                      <linearGradient id="globalScoreGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#ff0050" stopOpacity={0.6} />
                         <stop offset="100%" stopColor="#ff0050" stopOpacity={0} />
                       </linearGradient>
                     </defs>
-                    <Area type="monotone" dataKey="v" stroke="#ff0050" strokeWidth={2} fill="url(#sparklineGrad)" />
+                    <YAxis domain={[0, 100]} hide />
+                    <XAxis
+                      dataKey="fecha"
+                      tick={{ fill: '#e5e7eb', fontSize: 10 }}
+                      axisLine={false}
+                      tickLine={false}
+                      interval="preserveStartEnd"
+                      height={16}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        background: '#141418',
+                        border: '1px solid rgba(255,255,255,0.15)',
+                        borderRadius: 8,
+                        fontSize: 12,
+                      }}
+                      labelStyle={{ color: '#9ca3af' }}
+                      itemStyle={{ color: '#ff0050', fontWeight: 'bold' }}
+                      formatter={(v: number | undefined) => [`${v ?? 0}/100`, 'Calificación']}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="score"
+                      stroke="#ff0050"
+                      strokeWidth={3}
+                      fill="url(#globalScoreGrad)"
+                      dot={{ fill: '#ff0050', r: 4, strokeWidth: 2, stroke: '#fff' }}
+                      activeDot={{ r: 6, fill: '#ff0050', stroke: '#fff', strokeWidth: 2 }}
+                    />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
-            </div>
+            )}
 
             {/* Content */}
             <div className="relative z-20 p-8 flex-1">

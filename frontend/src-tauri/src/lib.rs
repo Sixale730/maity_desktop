@@ -1043,6 +1043,7 @@ pub fn run() {
             logging::commands::export_logs,
             logging::commands::open_log_directory,
             logging::commands::clear_old_logs,
+            logging::commands::frontend_log,
             // Coach commands
             coach::setup::install_coach_if_needed,
             coach::setup::cancel_gguf_download,

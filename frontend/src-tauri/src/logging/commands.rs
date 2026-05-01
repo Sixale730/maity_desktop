@@ -235,6 +235,18 @@ pub async fn open_log_directory() -> Result<(), String> {
     Ok(())
 }
 
+/// Log a message from the frontend into the Rust tracing logger.
+/// Useful for diagnostics when DevTools is unavailable.
+#[tauri::command]
+pub fn frontend_log(level: String, message: String) {
+    match level.as_str() {
+        "error" => tracing::error!(target: "frontend", "{}", message),
+        "warn" => tracing::warn!(target: "frontend", "{}", message),
+        "debug" => tracing::debug!(target: "frontend", "{}", message),
+        _ => tracing::info!(target: "frontend", "{}", message),
+    }
+}
+
 /// Clear old log files (keeps only the most recent)
 #[tauri::command]
 pub async fn clear_old_logs(keep_count: Option<usize>) -> Result<usize, String> {
