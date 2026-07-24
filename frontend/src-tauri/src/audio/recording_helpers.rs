@@ -383,12 +383,18 @@ pub async fn initialize_recording<R: Runtime>(
                     break;
                 }
                 let (mic_rms, mic_peak, sys_rms, sys_peak) = state_for_levels.get_audio_levels();
-                let _ = app_for_levels.emit(events::RECORDING_AUDIO_LEVELS, serde_json::json!({
+                let payload = serde_json::json!({
                     "micRms": mic_rms,
                     "micPeak": mic_peak,
                     "sysRms": sys_rms,
                     "sysPeak": sys_peak,
-                }));
+                });
+                // emit_to por ventana consumidora en vez de broadcast: a 10 Hz,
+                // el broadcast despertaba TODOS los webviews (device-picker
+                // incluido) para deserializar un payload que no usan.
+                for target in ["main", "coach-float", "recording-widget"] {
+                    let _ = app_for_levels.emit_to(target, events::RECORDING_AUDIO_LEVELS, payload.clone());
+                }
             }
         });
     }
