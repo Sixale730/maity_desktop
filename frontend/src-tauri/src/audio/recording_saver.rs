@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 use anyhow::Result;
 use log::{info, warn, error};
@@ -107,6 +108,8 @@ pub struct RecordingSaver {
     transcript_segments: Arc<Mutex<TranscriptStore>>,
     chunk_receiver: Option<mpsc::UnboundedReceiver<AudioChunk>>,
     is_saving: Arc<Mutex<bool>>,
+    transcripts_dirty: Arc<AtomicBool>,
+    transcript_io_lock: Arc<Mutex<()>>,
 }
 
 impl RecordingSaver {
@@ -119,6 +122,8 @@ impl RecordingSaver {
             transcript_segments: Arc::new(Mutex::new(TranscriptStore::new())),
             chunk_receiver: None,
             is_saving: Arc::new(Mutex::new(false)),
+            transcripts_dirty: Arc::new(AtomicBool::new(false)),
+            transcript_io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -162,12 +167,10 @@ impl RecordingSaver {
             error!("Failed to lock transcript segments for adding segment {}", segment_id);
         }
 
-        // NEW: Save incrementally to disk
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
-                warn!("Failed to write incremental transcript update: {}", e);
-            }
-        }
+        // No I/O here: this runs under the global RECORDING_MANAGER mutex per
+        // segment, and rewriting the whole transcripts.json each time is O(n²)
+        // over the session. The debounced writer task persists within 10s.
+        self.transcripts_dirty.store(true, Ordering::Relaxed);
     }
 
     /// Legacy method for backward compatibility - converts text to basic segment
@@ -225,6 +228,47 @@ impl RecordingSaver {
             }
         }
 
+        // Set saving flag BEFORE spawning tasks so their first ticks see it
+        if let Ok(mut is_saving) = self.is_saving.lock() {
+            *is_saving = true;
+        }
+
+        // Debounced transcript writer: persists transcripts.json every 10s
+        // while dirty, off the async runtime. Does one final write after
+        // is_saving flips to false (stop_and_save also writes synchronously;
+        // transcript_io_lock serializes both).
+        if let Some(folder) = self.meeting_folder.clone() {
+            let segments = self.transcript_segments.clone();
+            let dirty = self.transcripts_dirty.clone();
+            let io_lock = self.transcript_io_lock.clone();
+            let is_saving = self.is_saving.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
+                loop {
+                    interval.tick().await;
+                    let still_saving = is_saving.lock().map(|g| *g).unwrap_or(false);
+                    if dirty.swap(false, Ordering::Relaxed) {
+                        let segments = segments.clone();
+                        let folder = folder.clone();
+                        let io_lock = io_lock.clone();
+                        let write = tokio::task::spawn_blocking(move || {
+                            write_transcripts_snapshot(&segments, &folder, &io_lock)
+                        })
+                        .await;
+                        match write {
+                            Ok(Ok(count)) => info!("Debounced transcript write: {} segments", count),
+                            Ok(Err(e)) => warn!("Debounced transcript write failed: {}", e),
+                            Err(e) => warn!("Transcript writer join error: {}", e),
+                        }
+                    }
+                    if !still_saving {
+                        break;
+                    }
+                }
+                info!("Transcript writer task ended");
+            });
+        }
+
         // Start accumulation task
         let is_saving_clone = self.is_saving.clone();
         let incremental_saver_arc = self.incremental_saver.clone();
@@ -265,11 +309,6 @@ impl RecordingSaver {
 
                 info!("Recording saver accumulation task ended");
             });
-        }
-
-        // Set saving flag
-        if let Ok(mut is_saving) = self.is_saving.lock() {
-            *is_saving = true;
         }
 
         sender
@@ -335,58 +374,9 @@ impl RecordingSaver {
         Ok(())
     }
 
-    /// Write transcripts.json to disk (atomic write with temp file and validation)
+    /// Write transcripts.json to disk (atomic write with temp file)
     fn write_transcripts_json(&self, folder: &PathBuf) -> Result<()> {
-        // Clone segments to avoid holding lock during I/O
-        let segments_clone = if let Ok(store) = self.transcript_segments.lock() {
-            store.clone_vec()
-        } else {
-            error!("Failed to lock transcript segments for writing");
-            return Err(anyhow::anyhow!("Failed to lock transcript segments"));
-        };
-
-        info!("Writing {} transcript segments to JSON", segments_clone.len());
-
-        let transcript_path = folder.join("transcripts.json");
-        let temp_path = folder.join(".transcripts.json.tmp");
-
-        // Create JSON structure
-        let json = serde_json::json!({
-            "version": "1.0",
-            "segments": segments_clone,
-            "last_updated": chrono::Utc::now().to_rfc3339(),
-            "total_segments": segments_clone.len()
-        });
-
-        // Serialize to pretty JSON string
-        let json_string = serde_json::to_string_pretty(&json)
-            .map_err(|e| {
-                error!("Failed to serialize transcripts to JSON: {}", e);
-                anyhow::anyhow!("JSON serialization failed: {}", e)
-            })?;
-
-        // Write to temp file with error handling
-        std::fs::write(&temp_path, &json_string)
-            .map_err(|e| {
-                error!("Failed to write transcript temp file to {}: {}", temp_path.display(), e);
-                anyhow::anyhow!("Failed to write temp file: {}", e)
-            })?;
-
-        // Verify temp file was written correctly
-        if !temp_path.exists() {
-            error!("Temp transcript file does not exist after write: {}", temp_path.display());
-            return Err(anyhow::anyhow!("Temp file verification failed"));
-        }
-
-        // Atomic rename
-        std::fs::rename(&temp_path, &transcript_path)
-            .map_err(|e| {
-                error!("Failed to rename transcript file from {} to {}: {}",
-                       temp_path.display(), transcript_path.display(), e);
-                anyhow::anyhow!("Failed to rename transcript file: {}", e)
-            })?;
-
-        info!("✅ Successfully wrote transcripts.json with {} segments", segments_clone.len());
+        write_transcripts_snapshot(&self.transcript_segments, folder, &self.transcript_io_lock)?;
         Ok(())
     }
 
@@ -428,7 +418,12 @@ impl RecordingSaver {
 
         if !should_save_audio {
             info!("⚠️  No audio saver initialized (auto-save was disabled) - skipping audio finalization");
-            info!("✅ Transcripts and metadata already saved incrementally");
+            // With the debounced writer, up to 10s of tail may not be on disk yet
+            if let Some(folder) = &self.meeting_folder {
+                if let Err(e) = self.write_transcripts_json(folder) {
+                    error!("❌ Failed to write final transcripts: {}", e);
+                }
+            }
             return Ok(None);
         }
 
@@ -535,4 +530,42 @@ impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Snapshot the transcript store and write transcripts.json atomically.
+/// `io_lock` serializes the shared temp-file write+rename between the
+/// debounced writer task and the synchronous final write in `stop_and_save`.
+fn write_transcripts_snapshot(
+    segments: &Arc<Mutex<TranscriptStore>>,
+    folder: &PathBuf,
+    io_lock: &Arc<Mutex<()>>,
+) -> Result<usize> {
+    let segments_clone = segments
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Failed to lock transcript segments"))?
+        .clone_vec();
+
+    let json = serde_json::json!({
+        "version": "1.0",
+        "segments": segments_clone,
+        "last_updated": chrono::Utc::now().to_rfc3339(),
+        "total_segments": segments_clone.len()
+    });
+    // Compact JSON: the file is machine-read and pretty-printing doubles the bytes
+    let json_string = serde_json::to_string(&json)
+        .map_err(|e| anyhow::anyhow!("JSON serialization failed: {}", e))?;
+
+    let transcript_path = folder.join("transcripts.json");
+    let temp_path = folder.join(".transcripts.json.tmp");
+
+    let _io_guard = io_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Transcript IO lock poisoned"))?;
+
+    std::fs::write(&temp_path, &json_string)
+        .map_err(|e| anyhow::anyhow!("Failed to write temp file {}: {}", temp_path.display(), e))?;
+    std::fs::rename(&temp_path, &transcript_path)
+        .map_err(|e| anyhow::anyhow!("Failed to rename transcript file: {}", e))?;
+
+    Ok(segments_clone.len())
 }
