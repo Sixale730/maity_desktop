@@ -400,6 +400,21 @@ La app hace cosas que el sandbox restringe. Esto es lo que puede rebotar:
    de la firma, es lo primero que se rompe en un revisor. Diagnóstico: tras el clic en
    "Continuar con Google", `lsof -nP -iTCP:17823 -sTCP:LISTEN` debe listar el proceso.
 
+   > **Apple exige JUSTIFICAR `network.server` (rechazo automático 2.4.5, 26-ago-2026,
+   > build 0.2.58).** Un análisis automático de App Review detecta el entitlement y, si no
+   > encuentra "funcionalidad que lo justifique", rechaza antes de que lo vea un humano.
+   > La salida que Apple ofrece y que se tomó: (a) responder al mensaje en el Resolution
+   > Center (solo desde la UI de ASC, la API no expone las respuestas) explicando el
+   > listener loopback RFC 8252 §7.3 (`127.0.0.1:17823`, arranca al hacer clic en "Continuar
+   > con Google", una sola petición, se apaga al recibir el `code` o a los 5 min, único
+   > socket entrante de la app), y (b) dejar ese mismo texto en **App Review Information →
+   > Notes** (`appStoreReviewDetails.notes`, hoy va como primer párrafo). Si las notas se
+   > reescriben, **conservar ese párrafo**: sin él cada submission nueva vuelve a rebotar
+   > en el filtro automático. La alternativa (quitar el entitlement y depender del deep
+   > link `maity://auth/callback`) se descartó: nunca se probó end-to-end con Google real,
+   > `LoginScreen.tsx` solo resetea el spinner con `AUTH_SERVER_STOPPED` (que no existe en
+   > ese camino) y arrastra el riesgo #79 del secuestro de `maity://`.
+
 Si la 0.2.54 quedo **aprobada** en julio, los puntos 1-3 ya estan resueltos y solo hay
 que no romperlos. **Confirmar el estado de esa build en App Store Connect antes de
 invertir en depurar sandbox.**
