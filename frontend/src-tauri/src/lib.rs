@@ -71,6 +71,7 @@ pub mod store_update;
 pub mod summary;
 pub mod tray;
 pub mod utils;
+pub mod webview_memory;
 pub mod whisper_engine;
 
 use audio::{list_audio_devices, AudioDevice, trigger_audio_permission};
@@ -936,6 +937,15 @@ pub fn run() {
                             let _ = main_for_event.minimize();
                         }
                     }
+                    // Minimizar/restaurar llega como Resized y los show()+set_focus()
+                    // de tray/toast/single-instance como Focused: ambos reevalúan el
+                    // nivel de memoria del WebView2 (webview_memory.rs, dedup interno).
+                    if matches!(
+                        event,
+                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+                    ) {
+                        webview_memory::sync(&main_for_event);
+                    }
                 });
             }
 
@@ -1025,6 +1035,8 @@ pub fn run() {
 
                         if let Some(win) = app_handle_for_close.get_webview_window("main") {
                             let _ = win.hide();
+                            // hide() no emite evento de ventana: el nivel LOW se fija aquí.
+                            webview_memory::sync(&win);
                         }
                         if let Some(coach) = app_handle_for_close.get_webview_window("coach-float") {
                             let _ = coach.close();
