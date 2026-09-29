@@ -186,7 +186,7 @@ def quantize_int8(out: Path) -> None:
                          weight_type=QuantType.QUInt8, use_external_data_format=False)
 
 
-def quantize_nbits4(out: Path, block_size: int = 32) -> None:
+def quantize_nbits4(out: Path, block_size: int = 128) -> None:
     """MatMulNBits de 4 bits (com.microsoft) en el encoder; decoder_joint con la receta int8.
 
     Para pesos ternarios {-s, 0, +s} el bloque simétrico de 4 bits los representa sin
@@ -197,7 +197,7 @@ def quantize_nbits4(out: Path, block_size: int = 32) -> None:
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
     model = onnx.load(str(out / "encoder-model.onnx"))
-    q = MatMulNBitsQuantizer(model, block_size=block_size, is_symmetric=True, bits=4)
+    q = MatMulNBitsQuantizer(model, block_size=block_size, is_symmetric=True)  # 4 bits por defecto
     q.process()
     onnx.save_model(q.model.model, str(out / "encoder-model.int8.onnx"))  # nombre que busca la app
     quantize_dynamic(str(out / "decoder_joint-model.onnx"), str(out / "decoder_joint-model.int8.onnx"),
