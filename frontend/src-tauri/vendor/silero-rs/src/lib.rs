@@ -27,11 +27,26 @@
 //      `max(start_ms, speech_start_ms)` por la misma razón.
 //  P3. Modelo en `<crate>/silero_vad.onnx` en vez de `<crate>/models/`: el
 //      `.gitignore` del repo ignora `**/models/*.onnx`.
+//  P4. `deleted_samples` alineado a milisegundos (panic de producción de
+//      0.2.58 a 0.2.62: "Duration Xms is outside of session audio range" tras
+//      30-50 min de grabación, que detenía la grabación sola). Hay dos cambios:
+//      (a) el drain del brazo `SpeechEnd` borra `speech_end_idx` muestras, sin
+//      el `+ 1` del upstream, que dejaba el contador a una muestra de un ms
+//      exacto; (b) el brazo `Silence` redondea `deleted_end` hacia arriba
+//      (`div_ceil`), así que el arranque de una frase nunca cae antes del audio
+//      que sigue en el buffer. La secuencia que disparaba el panic: el force-cut
+//      del wrapper (`take_until`) cae dentro del silencio final, a menos de
+//      `pre_speech_pad` del `SpeechEnd`, y la voz vuelve antes de que
+//      `trim_start_silence` realinee el buffer. Tests: reproducción exacta +
+//      soak de 2 h con el patrón de llamadas de `audio/vad.rs`.
+//  T1. Sólo tests (`cfg(test)`): `speech_probability` consume `forced_probs`
+//      antes de correr el modelo, para forzar transiciones Silence → Speech en
+//      un frame exacto. En el binario es la inferencia de siempre.
 //
 // Recortes (sin cambio de comportamiento para Maity):
 //  - Sin feature `audio_resampler` (Maity siempre alimenta 16 kHz).
 //  - Sin los tests que leen `tests/audio/*.wav` (punteros git-LFS) ni
-//    `#[traced_test]`; se conservan los sintéticos y se añaden los de P1/P2.
+//    `#[traced_test]`; se conservan los sintéticos y se añaden los de P1/P2/P4.
 // ============================================================================
 #![doc = include_str!("../README.md")]
 pub use crate::errors::VadError;
@@ -80,6 +95,12 @@ pub struct VadSession {
 
     /// Cached current active samples
     cached_active_speech: Vec<f32>,
+
+    /// T1: probabilidades que `speech_probability` consume ANTES de correr el modelo. Sólo existe
+    /// en los tests del crate: con audio sintético Silero nunca detecta voz, y reproducir el
+    /// panic de `unchecked_duration_to_index` exige que la voz vuelva en un frame exacto.
+    #[cfg(test)]
+    forced_probs: std::collections::VecDeque<f32>,
 }
 
 impl fmt::Debug for VadSession {
@@ -191,6 +212,8 @@ impl VadSession {
             silent_samples: 0,
             speech_start_ms: None,
             cached_active_speech: vec![],
+            #[cfg(test)]
+            forced_probs: std::collections::VecDeque::new(),
         })
     }
 
@@ -291,6 +314,17 @@ impl VadSession {
         Ok(prob_tensor)
     }
 
+    /// Probabilidad de voz de un frame. T1: en los tests consume primero `forced_probs`; en el
+    /// binario es exactamente la inferencia del modelo.
+    fn speech_probability(&mut self, audio_frame: Vec<f32>) -> Result<f32> {
+        #[cfg(test)]
+        if let Some(prob) = self.forced_probs.pop_front() {
+            return Ok(prob);
+        }
+        let result = self.forward(audio_frame)?;
+        Ok(*result.try_extract_array::<f32>().unwrap().first().unwrap())
+    }
+
     /// Advance the VAD state machine with an audio frame. Keep between 30-96ms in length.
     /// Return indicates if a transition from speech to silence (or silence to speech) occurred.
     ///
@@ -301,9 +335,7 @@ impl VadSession {
         let samples = audio_frame.len();
         let frame_duration = self.samples_to_duration(samples);
 
-        let result = self.forward(audio_frame)?;
-
-        let prob = *result.try_extract_array::<f32>().unwrap().first().unwrap();
+        let prob = self.speech_probability(audio_frame)?;
 
         let mut vad_change = None;
 
@@ -328,8 +360,11 @@ impl VadSession {
                     .processed_duration()
                     .saturating_sub(self.config.pre_speech_pad)
                     .as_millis() as usize;
-                let deleted_end =
-                    self.samples_to_duration(self.deleted_samples).as_millis() as usize;
+                // P4: redondeo HACIA ARRIBA. Con `deleted_samples` fuera de un ms exacto,
+                // `as_millis()` truncaba y la frase arrancaba en audio ya borrado.
+                let deleted_end = self
+                    .deleted_samples
+                    .div_ceil(self.config.sample_rate / 1000);
                 let start_ms = start_ms.max(deleted_end);
                 if prob > self.config.positive_speech_threshold {
                     self.state = VadState::Speech {
@@ -401,7 +436,9 @@ impl VadSession {
                             let speech_end_idx = self
                                 .duration_to_index(Duration::from_millis(speech_end_ms as u64))
                                 .unwrap_or(0);
-                            let to_delete = (speech_end_idx + 1).min(self.session_audio.len());
+                            // P4: se borra HASTA `speech_end_ms`, sin incluirlo (upstream: `+ 1`).
+                            // La muestra de más dejaba `deleted_samples` a 1 de un ms exacto.
+                            let to_delete = speech_end_idx.min(self.session_audio.len());
                             self.session_audio.drain(0..to_delete);
                             self.deleted_samples += to_delete;
                             self.speech_start_ms = None;
@@ -1003,5 +1040,182 @@ mod tests {
         // Pre-redemption: `speech_start_ms` sigue en None y aun así el trim se detiene en 700 ms.
         session.trim_start_silence();
         assert_eq!(session.current_buffer_range().0, Duration::from_millis(700));
+    }
+
+    // ------------------------------------------------------------------
+    // Regresión del panic de producción (sep-2026, 0.2.58 → 0.2.62): "Duration Xms is
+    // outside of session audio range" en `unchecked_duration_to_index`, tras 30-50 min de
+    // grabación. Mata la tarea del pipeline → 10 errores recuperables → la grabación se
+    // detiene sola y la jornada no rearranca hasta la siguiente hora en punto.
+    // Las probabilidades se fuerzan con `forced_probs` (T1); la secuencia de llamadas es la
+    // de `ContinuousVadProcessor::process_chunk` (frontend/src-tauri/src/audio/vad.rs).
+    // ------------------------------------------------------------------
+
+    const SPEECH: f32 = 0.9;
+    const NOISE: f32 = 0.4; // entre los umbrales de Maity: ni arranca voz ni cuenta como silencio
+    const QUIET: f32 = 0.0;
+
+    /// Config de producción: `ContinuousVadProcessor::new` + redemption de 600 ms de `pipeline.rs`.
+    fn maity_config() -> VadConfig {
+        VadConfig {
+            positive_speech_threshold: 0.50,
+            negative_speech_threshold: 0.25,
+            pre_speech_pad: Duration::from_millis(200),
+            post_speech_pad: Duration::from_millis(500),
+            redemption_time: Duration::from_millis(600),
+            sample_rate: 16000,
+            min_speech_time: Duration::from_millis(100),
+        }
+    }
+
+    /// Un chunk del wrapper: `process` de 30 ms con la probabilidad dada + `trim_start_silence`.
+    fn wrapper_chunk(session: &mut VadSession, prob: f32) -> Vec<VadTransition> {
+        session.forced_probs.push_back(prob);
+        let transitions = session.process(&[0.0; 480]).unwrap();
+        session.trim_start_silence();
+        transitions
+    }
+
+    fn feed(session: &mut VadSession, prob: f32, chunks: usize) -> Vec<VadTransition> {
+        (0..chunks)
+            .flat_map(|_| wrapper_chunk(session, prob))
+            .collect()
+    }
+
+    /// Reproducción exacta. El force-cut del wrapper (`take_until` cada 2 s de habla acumulada)
+    /// cae DENTRO del silencio final y a menos de `pre_speech_pad` del `SpeechEnd`; la voz vuelve
+    /// antes de que `trim_start_silence` realinee el buffer, y el `SpeechEnd` de esa frase corta
+    /// (sin force-cut propio) pide audio ya borrado.
+    #[test]
+    fn speech_resuming_right_after_a_force_cut_in_the_trailing_silence_does_not_panic() {
+        let mut session = VadSession::new(maity_config()).unwrap();
+
+        feed(&mut session, QUIET, 33); // 0-990 ms
+        let starts = feed(&mut session, SPEECH, 50); // 990-2490 ms
+        assert!(matches!(starts[..], [VadTransition::SpeechStart { .. }]));
+
+        // Silencio final: el force-cut llega a los 540 ms de silencio (redemption = 600 ms). La
+        // frontera es el inicio del chunk actual en el reloj del crate, múltiplo de 30 ms como
+        // todas las duraciones de los panics de producción.
+        assert!(feed(&mut session, QUIET, 18).is_empty()); // hasta 3030 ms
+        let boundary = session.processed_duration() - Duration::from_millis(30);
+        assert_eq!(boundary, Duration::from_millis(3000));
+        session.take_until(boundary);
+
+        let ends = feed(&mut session, QUIET, 3); // 3120 ms: 630 ms de silencio > redemption
+        assert!(matches!(ends[..], [VadTransition::SpeechEnd { .. }]));
+
+        // La voz vuelve en el siguiente chunk: frase de 300 ms que no llega a su propio force-cut.
+        let resumed_at_ms = session.processed_duration().as_millis() as usize;
+        let starts = feed(&mut session, SPEECH, 10);
+        assert!(matches!(starts[..], [VadTransition::SpeechStart { .. }]));
+        // Antes del fix: panic "Duration 3000ms is outside of session audio range".
+        let ends = feed(&mut session, QUIET, 21);
+        let [VadTransition::SpeechEnd {
+            start_timestamp_ms,
+            end_timestamp_ms,
+            samples,
+        }] = ends.as_slice()
+        else {
+            panic!("se esperaba un SpeechEnd, llegó {ends:?}");
+        };
+        assert!(*start_timestamp_ms >= boundary.as_millis() as usize);
+        assert!(
+            *start_timestamp_ms <= resumed_at_ms,
+            "el segmento cubre el arranque de la frase"
+        );
+        assert!(
+            *end_timestamp_ms >= resumed_at_ms + 300,
+            "y la frase completa"
+        );
+        assert_eq!(samples.len(), (end_timestamp_ms - start_timestamp_ms) * 16);
+    }
+
+    /// Guion de `minutes` minutos con el patrón de llamadas de producción (`process` + `trim` por
+    /// chunk y el force-cut del wrapper cada 2 s de audio acumulado en habla), con ráfagas de voz,
+    /// silencio y ruido pseudoaleatorias (LCG: misma semilla, mismo guion). Devuelve las frases
+    /// cerradas y las muestras que quedan en el buffer del crate.
+    fn run_wrapper_script(mut seed: u64, minutes: usize) -> (usize, usize) {
+        const CHUNK: usize = 480;
+        const FORCE_CUT_SAMPLES: usize = 32_000; // audio/vad.rs: `max_speech_samples` (2 s)
+        let mut session = VadSession::new(maity_config()).unwrap();
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+
+        // Espejo del estado de `ContinuousVadProcessor`.
+        let mut in_speech = false;
+        let mut processed = 0usize; // `processed_samples` del wrapper
+        let mut speech_start = 0usize; // `speech_start_sample`
+        let mut current = 0usize; // `current_speech.len()`
+        let mut speech_ends = 0usize;
+        // Guion: voz de 0.1-3 s alternando con pausas de 30 ms-1.5 s (una de cada 4, ruido).
+        let (mut speaking, mut prob, mut left) = (false, QUIET, 0u64);
+
+        for _ in 0..(minutes * 60 * 1000 / 30) {
+            if left == 0 {
+                speaking = !speaking;
+                (prob, left) = if speaking {
+                    (SPEECH, 3 + next(98))
+                } else {
+                    (if next(4) == 0 { NOISE } else { QUIET }, 1 + next(50))
+                };
+            }
+            left -= 1;
+
+            session.forced_probs.push_back(prob);
+            for transition in session.process(&[0.0; CHUNK]).unwrap() {
+                match transition {
+                    VadTransition::SpeechStart { .. } => {
+                        in_speech = true;
+                        speech_start = processed;
+                        current = 0;
+                    }
+                    VadTransition::SpeechEnd { .. } => {
+                        in_speech = false;
+                        current = 0;
+                        speech_ends += 1;
+                    }
+                }
+            }
+            session.trim_start_silence();
+            if in_speech && current >= FORCE_CUT_SAMPLES {
+                let boundary = Duration::from_millis(((speech_start + current) / 16) as u64);
+                if boundary <= session.session_time() {
+                    session.take_until(boundary);
+                }
+                current = 0;
+                speech_start = processed;
+            }
+            if in_speech {
+                current += CHUNK;
+            }
+            processed += CHUNK;
+        }
+
+        (speech_ends, session.session_audio_samples())
+    }
+
+    /// Soak: 2 h simuladas del guion por semilla. En producción el panic aparecía tras 30-50 min
+    /// de grabación; esto cubre variantes de la misma secuencia que la reproducción exacta no fija.
+    /// Sin P4, 19 de 20 semillas truenan (entre el minuto 2 y el 109); estas tres lo hacían a los
+    /// 36, 9 y 2.6 min.
+    #[test]
+    fn two_hours_of_wrapper_calls_never_index_deleted_audio() {
+        for seed in [0x5EED_0001, 0x5EED_0003, 0x5EED_000C] {
+            let (speech_ends, buffered) = run_wrapper_script(seed, 120);
+            assert!(
+                speech_ends > 1000,
+                "el guion debe ejercitar muchas frases: {speech_ends}"
+            );
+            // #01: el buffer interno sigue acotado (pre_speech_pad en silencio, ~2 s + pads en habla).
+            assert!(
+                buffered < 4 * 16_000,
+                "seed {seed:#x}: {buffered} muestras en el buffer"
+            );
+        }
     }
 }

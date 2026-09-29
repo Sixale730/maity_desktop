@@ -168,6 +168,10 @@ Ordenados por impacto estimado en RAM, luego CPU, luego disco y red.
   force-cut de 2 s, con test.
 - **Riesgo**: validar con los tests snapshot y consistency del crate; `trim_start_silence` es API
   pública pensada para esto.
+- **Regresión (corregida, parche P4 del crate)**: el `take_until` de este cambio volvió alcanzable un
+  `+ 1` del upstream en el drain de `SpeechEnd`, lo que causaba un panic "Duration Xms is outside of
+  session audio range" tras 30-50 min de grabación que la detenía sola (0.2.58 a 0.2.62). Detalle en
+  `docs/REGLAS_AUDIO_GRABACION.md` § El VAD de Silero.
 
 ### #02 · Parakeet se carga al arrancar, antes del login, y nunca se descarga
 `Crítico` · RAM · Idle/Arranque/Jornada · esfuerzo M · verificado · **se encoge por lote** · **CERRADO** `252ed41`
