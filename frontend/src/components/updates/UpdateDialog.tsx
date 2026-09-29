@@ -49,6 +49,12 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
   const isSideloaded = isStoreChannel && updateInfo?.storeSource === 'sideload';
   const canInstallFromStore = isStoreChannel && updateInfo?.storeSource === 'api' && !storeInstallFailed;
   const storeBusy = isClosingToUpdate || isInstallingFromStore;
+  // Update OBLIGATORIO (Partner Center): sin "Más tarde" y sin cerrar el diálogo…
+  // salvo con una grabación en curso, que nunca se corta por un update: ahí se
+  // puede cerrar y Rust (`store_update.rs`) lo instala al quedar en reposo.
+  const [recordingBlocksMandatory, setRecordingBlocksMandatory] = useState(false);
+  const isMandatory = canInstallFromStore && updateInfo?.mandatory === true;
+  const blockClose = isMandatory && !recordingBlocksMandatory;
   // StoreContext no expone el número nuevo: puede faltar. Y nunca se pinta una
   // "Nueva Versión" igual a la actual (el bug de e4f31b1 leía el paquete instalado).
   const newVersion =
@@ -67,8 +73,17 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
       setIsClosingToUpdate(false);
       setIsInstallingFromStore(false);
       setStoreInstallFailed(false);
+      setRecordingBlocksMandatory(false);
 
       if (updateInfo.channel === 'store') {
+        // Obligatorio abierto a media grabación: cerrable desde el primer momento.
+        if (updateInfo.mandatory) {
+          invoke<RecordingState>('get_recording_state')
+            .then((state) => {
+              if (state?.is_recording) setRecordingBlocksMandatory(true);
+            })
+            .catch(() => setRecordingBlocksMandatory(true));
+        }
         return;
       }
 
@@ -88,6 +103,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
       setIsClosingToUpdate(false);
       setIsInstallingFromStore(false);
       setStoreInstallFailed(false);
+      setRecordingBlocksMandatory(false);
     }
   }, [open, updateInfo]);
 
@@ -278,6 +294,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
       if (state?.is_recording) {
         void fileLogger.info('updater_dialog', 'store-install-refused-recording', { phase: state.phase });
         toast.warning('Hay una grabación en curso. Detenla antes de actualizar Maity.');
+        setRecordingBlocksMandatory(true);
         return;
       }
       void fileLogger.info('updater_dialog', 'store-install-start', { version: updateInfo?.version });
@@ -292,6 +309,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
           break;
         case 'recordingActive':
           toast.warning('Hay una grabación en curso. Detenla antes de actualizar Maity.');
+          setRecordingBlocksMandatory(true);
           break;
         case 'noUpdates':
           setStoreInstallFailed(true);
@@ -324,7 +342,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
   // Prevent closing the dialog when downloading
   const handleOpenChange = (newOpen: boolean) => {
     // If trying to close while downloading, prevent it
-    if (!newOpen && (isDownloading || isInstallingFromStore)) {
+    if (!newOpen && (isDownloading || isInstallingFromStore || blockClose)) {
       return;
     }
     // Otherwise, allow normal close behavior
@@ -333,14 +351,14 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
 
   // Prevent ESC key from closing dialog during download
   const handleEscapeKeyDown = (event: KeyboardEvent) => {
-    if (isDownloading || isInstallingFromStore) {
+    if (isDownloading || isInstallingFromStore || blockClose) {
       event.preventDefault();
     }
   };
 
   // Prevent outside clicks from closing dialog during download
   const handleInteractOutside = (event: Event) => {
-    if (isDownloading || isInstallingFromStore) {
+    if (isDownloading || isInstallingFromStore || blockClose) {
       event.preventDefault();
     }
   };
@@ -355,7 +373,8 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
           crece hasta el ancho mínimo de su hijo más ancho (el pie con 3 botones
           `whitespace-nowrap`) y versiones + caja gris se salían del card (captura 2026-09-23). */}
       <DialogContent
-        className="sm:max-w-[540px] grid-cols-[minmax(0,1fr)]"
+        // Obligatorio sin grabación: se oculta también la X (el `DialogPrimitive.Close` absoluto).
+        className={`sm:max-w-[540px] grid-cols-[minmax(0,1fr)]${blockClose ? ' [&>button.absolute]:hidden' : ''}`}
         onEscapeKeyDown={handleEscapeKeyDown}
         onInteractOutside={handleInteractOutside}
       >
@@ -375,6 +394,11 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
               <>
                 <Store className="h-5 w-5 shrink-0 text-maity-blue" />
                 Esta copia de Maity no se actualiza sola
+              </>
+            ) : isMandatory ? (
+              <>
+                <Store className="h-5 w-5 shrink-0 text-maity-blue" />
+                Actualización obligatoria
               </>
             ) : isStoreChannel ? (
               <>
@@ -439,6 +463,13 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
                   <p className="text-sm text-foreground">
                     Al terminar, Maity se cierra para aplicar la actualización.
                   </p>
+                  {isMandatory && (
+                    <p className="text-sm text-foreground">
+                      {recordingBlocksMandatory
+                        ? 'Esta actualización es obligatoria: se instalará sola en cuanto termine la grabación.'
+                        : 'Esta actualización es obligatoria para seguir usando Maity.'}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -527,9 +558,12 @@ export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogPro
           )}
           {!isDownloading && !error && canInstallFromStore && (
             <>
-              <Button variant="outline" onClick={() => handleOpenChange(false)} disabled={storeBusy}>
-                Más Tarde
-              </Button>
+              {/* Obligatorio: nunca "Más tarde" (con grabación en curso se cierra con la X). */}
+              {!isMandatory && (
+                <Button variant="outline" onClick={() => handleOpenChange(false)} disabled={storeBusy}>
+                  Más Tarde
+                </Button>
+              )}
               <Button variant="outline" onClick={handleOpenStore} disabled={storeBusy}>
                 <ExternalLink className="h-4 w-4 mr-2" />
                 Abrir la Store

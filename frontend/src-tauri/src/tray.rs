@@ -358,7 +358,8 @@ fn toggle_recording_widget_handler<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-fn check_updates_handler<R: Runtime>(app: &AppHandle<R>) {
+/// También lo usa `store_update.rs` para poner al frente un update OBLIGATORIO al abrir.
+pub(crate) fn check_updates_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.eval(

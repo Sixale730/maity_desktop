@@ -198,7 +198,7 @@ tareas de proceso, así que su payload **no** lleva `trigger` ni
 | `stt.engine_lifecycle` | Carga o descarga **real** de un motor STT local (`engine.rs::ensure_stt_warm` / `unload_stt`, y el reciclado de `parakeet_engine.rs`) | `action` = `loaded` \| `unloaded`; `reason` = `login` \| `registration` \| `prewarm` \| `recording_start` \| `download_complete` \| `logout` \| `idle` \| `recycle_failed` \| `batch` \| `batch_done`; `provider`, `model`, `elapsed_ms` (sólo en `loaded`), `tier`; `status` = `ok` \| `error` |
 | `stt.batch_job` | Un job de transcripción por lote terminó (`batch/planner.rs::process_queue`; una fila por intento terminal, éxito o fallo) | `trigger` = `manual` \| `rotation` \| `auto_close` (el ORIGEN del segmento — se conserva en crash recovery porque decide la política de descarte); `recovered` = `true` si la fila venía de una recuperación post-crash (`last_error='crash_recovery'` al reclamarla; fiable en el intento 1); `outcome` = `saved` \| `discarded` \| `finalize_failed` \| `transcribe_failed`; `gate` = `normal` \| `away` \| `drain` (rama del gate que dejó pasar el job; `away` = persona ausente con presión o headroom en contra, `batch/presence.rs`; ausente en filas previas a sep-2026); `attempts`; con éxito además `audio_secs`, `voiced_secs`, `wall_ms`, `rtf`, `words`, `segments`; `status` = `ok` \| `error` |
 | `stt.batch_deferred` | El gate híbrido difirió un job (`batch/planner.rs::gate`); **latch por episodio**: la misma razón consecutiva NO re-emite (un episodio de presión de horas sería una fila cada 5 min) | `reason` = `pressure` \| `headroom` \| `cpu` \| `streaming_active`; `level` = `normal` \| `elevated` \| `critical`; `status` = `ok` |
-| `update.store_auto` | Auto-update silencioso del canal Store (`store_update.rs::spawn_auto_updater`): descarga en segundo plano cada 4 h e instala al abrir o en reposo fuera de la jornada con la main oculta. Solo paquetes `SignatureKind: Store`. `install_started` se escribe ANTES de instalar porque, si se completa, Windows mata el proceso; el éxito se confirma con el `app.start` siguiente (`prev_exit_reason: update`, detail `store_auto`) y la versión nueva | `stage` = `downloaded` \| `download_failed` \| `install_started` \| `install_failed`; `trigger` = `startup` \| `idle` (solo en `install_*`); `status` = `ok` \| `error` (+ columna `error` con el motivo) |
+| `update.store_auto` | Auto-update silencioso del canal Store (`store_update.rs::spawn_auto_updater`): descarga en segundo plano cada 4 h e instala al abrir o en reposo fuera de la jornada con la main oculta. Solo paquetes `SignatureKind: Store`. `install_started` se escribe ANTES de instalar porque, si se completa, Windows mata el proceso; el éxito se confirma con el `app.start` siguiente (`prev_exit_reason: update`, detail `store_auto`) y la versión nueva | `stage` = `downloaded` \| `download_failed` \| `install_started` \| `install_failed` \| `mandatory_hold` (update OBLIGATORIO al abrir: jornada retenida ≤10 min, main al frente con el diálogo sin "Más tarde"); `trigger` = `startup` \| `idle` (solo en `install_*` y `mandatory_hold`); `status` = `ok` \| `error` (+ columna `error` con el motivo) |
 
 > **`stt.engine_lifecycle` (sep-2026, #02).** Parakeet se precargaba en el
 > `setup()` sin sesión y nunca se descargaba: 600 MB residentes desde el login
@@ -378,6 +378,7 @@ un techo fijo**: leerla de `mem_sample_age_s`, nunca asumir 30 s.
 | idle | `!in_window` | `outside_window` |
 | idle | skip `NoSession` | `no_session` |
 | idle | skip `RegistrationIncomplete` | `no_registration` |
+| idle | skip `UpdatePending` (update OBLIGATORIO de la Store al abrir; retención ≤10 min, `store_update.rs`) | `update_pending` |
 | idle | rearme vigente causa `auto_close` | `closed_for_day` |
 | idle | rearme vigente causa `user_stop` | `stopped_by_user` |
 | idle | backoff.code `mic_not_found` | `mic_not_found` |
@@ -387,7 +388,7 @@ un techo fijo**: leerla de `mem_sample_age_s`, nunca asumir 30 s.
 | idle | cualquier otro caso (skip `ManualInProgress` recién terminado, primer tick, etc.) | `pending` |
 
 - `transcription_not_ready` NO se usa en telemetría porque esconde `mic_in_use`. El string de la UI (`SkipReason::as_str`) no cambia.
-- Los 16 valores no nulos viven en `IDLE_REASONS` (`scheduled_recording/status_snapshot.rs`), en el mismo orden de precedencia que `fn idle_reason`: `paused_by_user`, `initializing`, `jornada_unconfigured`, `jornada_off`, `scheduler_stopped`, `session_ending`, `outside_window`, `no_session`, `no_registration`, `closed_for_day`, `stopped_by_user`, `mic_not_found`, `mic_permission_denied`, `mic_in_use`, `start_failed`, `pending`. Un valor nuevo exige una fila aquí, una rama en `fn idle_reason` y otra en la query.
+- Los 17 valores no nulos viven en `IDLE_REASONS` (`scheduled_recording/status_snapshot.rs`), en el mismo orden de precedencia que `fn idle_reason`: `paused_by_user`, `initializing`, `jornada_unconfigured`, `jornada_off`, `scheduler_stopped`, `session_ending`, `outside_window`, `no_session`, `no_registration`, `update_pending`, `closed_for_day`, `stopped_by_user`, `mic_not_found`, `mic_permission_denied`, `mic_in_use`, `start_failed`, `pending`. Un valor nuevo exige una fila aquí, una rama en `fn idle_reason` y otra en la query.
 - `closed_for_day` dura hasta el siguiente inicio de ventana (un turno 22-06 que cierra a las 06:00 conserva 22:00-00:00); `stopped_by_user`, hasta la siguiente hora en punto. Los dos sobreviven al reinicio de la app (`scheduled_recording_runtime.json`). `session_ending` es una retención solo en memoria (≤15 min) mientras se sale, se cierra sesión o se apaga; ninguna de esas rutas escribe supresión a disco.
 
 Diseño (emisor JS): un solo interval de 5 min; la cadencia real la decide
@@ -921,6 +922,7 @@ select nombre, dia,
              and not coalesce(horario->'windows'->0->'days_of_week' @> to_jsonb(dow), true)) then 'fuera de horario'
     when motivo = 'no_session' or logout > 0 then 'sesión de Maity cerrada'
     when motivo = 'no_registration' then 'registro incompleto'
+    when motivo = 'update_pending' then 'actualización obligatoria en curso'
     when motivo in ('mic_not_found','mic_permission_denied') or fallo_mic > 0 then 'sin micrófono / permiso'
     when motivo = 'paused_by_user' or hb_pausa > 0 then 'pausada'
     when motivo = 'stopped_by_user' then 'detenida por el usuario'

@@ -190,7 +190,7 @@ pub(crate) fn view_from_slot(slot: &Slot, now: NaiveDateTime) -> JornadaView {
     }
 }
 
-/// Dominio cerrado de `idle_reason` (16 valores no nulos; contrato §1.3). Un valor nuevo
+/// Dominio cerrado de `idle_reason` (17 valores no nulos; contrato §1.3). Un valor nuevo
 /// exige una fila aquí, una en `idle_reason()` y una en la query de clasificación.
 pub const IDLE_REASONS: &[&str] = &[
     "paused_by_user",
@@ -202,6 +202,7 @@ pub const IDLE_REASONS: &[&str] = &[
     "outside_window",
     "no_session",
     "no_registration",
+    "update_pending",
     "closed_for_day",
     "stopped_by_user",
     "mic_not_found",
@@ -252,6 +253,7 @@ pub(crate) fn idle_reason(rec: RecordingPhase, v: Option<&JornadaView>) -> Optio
     match v.skip {
         Some(SkipReason::NoSession) => return Some("no_session"),
         Some(SkipReason::RegistrationIncomplete) => return Some("no_registration"),
+        Some(SkipReason::UpdatePending) => return Some("update_pending"),
         _ => {}
     }
     if let Some(r) = v.rearm {
@@ -673,13 +675,21 @@ mod tests {
     }
 
     #[test]
+    fn update_pending_sale_como_su_propio_motivo() {
+        let now = t(2026, 9, 23, 10, 0);
+        let mut v = base_view(now);
+        v.skip = Some(SkipReason::UpdatePending);
+        assert_eq!(idle_reason(RecordingPhase::Idle, Some(&v)), Some("update_pending"));
+    }
+
+    #[test]
     fn transcription_not_ready_nunca_sale_literal() {
         assert!(!IDLE_REASONS.contains(&"transcription_not_ready"));
     }
 
     #[test]
-    fn idle_reasons_son_16_sin_duplicados() {
-        assert_eq!(IDLE_REASONS.len(), 16);
+    fn idle_reasons_son_17_sin_duplicados() {
+        assert_eq!(IDLE_REASONS.len(), 17);
         let mut sorted = IDLE_REASONS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();

@@ -80,6 +80,9 @@ pub(crate) enum SkipReason {
     MicAccessDenied,
     /// Fallo de arranque en back-off: se reintentará, pero no en este tick.
     StartBackoff,
+    /// Update OBLIGATORIO de la Store al abrir: la jornada espera a que se
+    /// instale, como máximo `MANDATORY_HOLD` (store_update.rs, sep-2026).
+    UpdatePending,
 }
 
 impl SkipReason {
@@ -94,6 +97,7 @@ impl SkipReason {
             SkipReason::NoInputDevice => "no_input_device",
             SkipReason::MicAccessDenied => "mic_access_denied",
             SkipReason::StartBackoff => "start_backoff",
+            SkipReason::UpdatePending => "update_pending",
         }
     }
 
@@ -124,6 +128,9 @@ impl SkipReason {
             }
             SkipReason::StartBackoff => {
                 "No se pudo iniciar la jornada; se reintentará más tarde."
+            }
+            SkipReason::UpdatePending => {
+                "Maity se está actualizando; la jornada empieza en cuanto termine."
             }
         }
     }
@@ -984,6 +991,11 @@ async fn evaluate_tick<R: Runtime>(
             // lo rechaza; aquí se skipea antes para no quemar un intento.
             if !crate::state::registration_completed(app).await {
                 return (SchedulerPhase::Armed, Some(SkipReason::RegistrationIncomplete));
+            }
+            // Update OBLIGATORIO al abrir: esperar a que se instale (máx. 10 min;
+            // store_update.rs). Solo el ARRANQUE: cierre y rotación no pasan por aquí.
+            if crate::store_update::jornada_held_for_update() {
+                return (SchedulerPhase::Armed, Some(SkipReason::UpdatePending));
             }
 
             // ¿Re-arme pendiente (paro manual reciente o supresión por cierre)? No arrancar aún.

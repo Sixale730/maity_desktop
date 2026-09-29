@@ -43,6 +43,13 @@ export interface UpdateInfo {
    * actualiza, el diálogo pide reinstalar desde la Store.
    */
   storeSource?: 'api' | 'config' | 'sideload';
+  /**
+   * Solo `storeSource: 'api'`: el paquete se publicó como OBLIGATORIO en Partner
+   * Center. La Store no fuerza nada por sí sola: el diálogo deja de ofrecer
+   * "Más tarde" y Rust (`store_update.rs`) lo instala en el primer momento sin
+   * grabación aunque sea horario de jornada o la ventana esté visible.
+   */
+  mandatory?: boolean;
   version?: string;
   date?: string;
   body?: string;
@@ -250,6 +257,7 @@ export class UpdateService {
           currentVersion,
           channel: 'store',
           storeSource: 'api',
+          ...(api.mandatory ? { mandatory: true } : {}),
           ...(version ? { version } : {}),
         };
       }

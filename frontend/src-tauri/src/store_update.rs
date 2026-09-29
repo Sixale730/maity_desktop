@@ -109,20 +109,65 @@ pub(crate) struct ApplyInputs {
     pub jornada_in_window: bool,
     /// La main está visible (el usuario la puede estar usando).
     pub main_visible: bool,
+    /// Publicado como OBLIGATORIO en Partner Center.
+    pub mandatory: bool,
 }
 
 /// Pura. ¿Se puede cerrar Maity para instalar ya? Al arrancar basta con estar en
 /// reposo: la app se acaba de abrir y reabrirla a los segundos es justo lo que se
 /// pide ("al abrir se aplica sola"). Con la app en uso además hace falta estar
-/// fuera de la jornada y con la ventana oculta: nunca se cierra en la cara.
+/// fuera de la jornada y con la ventana oculta: nunca se cierra en la cara —
+/// salvo un update OBLIGATORIO, que solo respeta la grabación y el lote.
 pub(crate) fn may_apply(i: &ApplyInputs) -> bool {
     if !i.phase_idle || i.batch_processing {
         return false;
     }
     match i.trigger {
         ApplyTrigger::Startup => true,
-        ApplyTrigger::Idle => !i.jornada_in_window && !i.main_visible,
+        ApplyTrigger::Idle => i.mandatory || (!i.jornada_in_window && !i.main_visible),
     }
+}
+
+// ── Update OBLIGATORIO al abrir: retención de la jornada (sep-2026) ─────────────
+//
+// "Mandatory" en Partner Center es solo una marca (`StorePackageUpdate.Mandatory`):
+// la Store no fuerza nada. Maity la honra así: al abrir, ANTES de que la jornada
+// pueda grabar, pregunta a la Store; si hay un update obligatorio, retiene el
+// arranque de la jornada (`SkipReason::UpdatePending`) hasta `MANDATORY_HOLD`,
+// trae la main al frente con el diálogo sin "Más tarde" y lo descarga e instala
+// en silencio. Si en ese plazo no se pudo (sin red, la Store falla), la jornada
+// arranca y el update se instala en el primer momento sin grabación.
+
+/// Máximo que se retiene la jornada por un update obligatorio (decisión 09-29).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const MANDATORY_HOLD: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Retención provisional mientras se pregunta a la Store al abrir: la jornada no
+/// arranca a media consulta. Se suelta en cuanto la Store responde.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const PROBE_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Epoch ms hasta el que la jornada no arranca (0 = sin retención).
+static HOLD_UNTIL_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn set_hold(d: Option<std::time::Duration>) {
+    let until = d.map_or(0, |d| now_ms() + d.as_millis() as i64);
+    HOLD_UNTIL_MS.store(until, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Pura. ¿Sigue vigente la retención?
+pub(crate) fn hold_active_at(until_ms: i64, now_ms: i64) -> bool {
+    until_ms > 0 && now_ms < until_ms
+}
+
+/// ¿La jornada debe esperar por un update obligatorio? Lo consulta el scheduler
+/// antes de arrancar un segmento.
+pub fn jornada_held_for_update() -> bool {
+    hold_active_at(HOLD_UNTIL_MS.load(std::sync::atomic::Ordering::SeqCst), now_ms())
 }
 
 /// Pura. Línea de comando con la que Windows reabre Maity tras instalar. Si el
@@ -265,10 +310,20 @@ pub fn spawn_auto_updater(app: tauri::AppHandle) {
             log::info!("[store_update] auto-update inactivo (sin firma de la Store)");
             return;
         }
+        // Síncrono, antes del spawn: la jornada no arranca mientras se pregunta.
+        set_hold(Some(PROBE_HOLD));
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(STARTUP_DELAY).await;
-            try_apply_staged(&app, ApplyTrigger::Startup).await;
-            tokio::time::sleep(FIRST_CHECK_DELAY.saturating_sub(STARTUP_DELAY)).await;
+            let started = std::time::Instant::now();
+            if startup_probe(&app).await {
+                // Obligatorio: descargar ya (si no estaba) e instalar al abrir. Si no
+                // se puede, el diálogo queda al frente y la retención vence sola.
+                check_and_download(&app).await;
+                try_apply_staged(&app, ApplyTrigger::Startup).await;
+            } else {
+                tokio::time::sleep(STARTUP_DELAY.saturating_sub(started.elapsed())).await;
+                try_apply_staged(&app, ApplyTrigger::Startup).await;
+            }
+            tokio::time::sleep(FIRST_CHECK_DELAY.saturating_sub(started.elapsed())).await;
             let mut last_check: Option<std::time::Instant> = None;
             loop {
                 if last_check.map_or(true, |t| t.elapsed() >= AUTO_CHECK_EVERY) {
@@ -286,6 +341,60 @@ pub fn spawn_auto_updater(app: tauri::AppHandle) {
     }
 }
 
+/// Al abrir: ¿hay un update OBLIGATORIO? Si sí, retiene la jornada
+/// `MANDATORY_HOLD` y pone al frente la main con el diálogo; si no (o la Store no
+/// responde), suelta la retención provisional. Devuelve si es obligatorio.
+#[cfg(target_os = "windows")]
+async fn startup_probe(app: &tauri::AppHandle) -> bool {
+    let mandatory = match imp::main_hwnd(app) {
+        Ok(hwnd) => crate::startup_task::with_mta(move || {
+            let ctx = imp::store_context(hwnd)?;
+            let updates = imp::pending_updates(&ctx)?;
+            imp::summarize(&updates, None)
+        })
+        .await
+        .map(|c| c.available && c.mandatory),
+        Err(e) => Err(e),
+    };
+    match mandatory {
+        Ok(true) => {
+            log::info!("[store_update] update OBLIGATORIO al abrir: jornada retenida");
+            set_hold(Some(MANDATORY_HOLD));
+            MANDATORY_FOREGROUND.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::tray::check_updates_handler(app);
+            emit_auto(app, "mandatory_hold", Some(ApplyTrigger::Startup), crate::logging::telemetry::status::TelemetryStatus::Ok, None).await;
+            true
+        }
+        Ok(false) => {
+            set_hold(None);
+            false
+        }
+        Err(e) => {
+            log::warn!("[store_update] consulta al abrir falló (sin retención): {e}");
+            set_hold(None);
+            false
+        }
+    }
+}
+
+/// Un update obligatorio al abrir pide la main al frente: el `app-ready` del
+/// autostart no la minimiza (lib.rs).
+static MANDATORY_FOREGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn mandatory_wants_foreground() -> bool {
+    MANDATORY_FOREGROUND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `mandatory` del marcador (ausente en marcadores viejos = no obligatorio).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn marker_mandatory(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("mandatory").and_then(|m| m.as_bool()))
+        .unwrap_or(false)
+}
+
 #[cfg(target_os = "windows")]
 async fn check_and_download(app: &tauri::AppHandle) {
     let Some(marker) = staged_marker_path(app) else { return };
@@ -299,14 +408,18 @@ async fn check_and_download(app: &tauri::AppHandle) {
         if updates.Size().unwrap_or(0) == 0 {
             return Ok(None);
         }
-        imp::silent_download(&ctx, &updates).map(Some)
+        let mandatory = imp::summarize(&updates, None)?.mandatory;
+        imp::silent_download(&ctx, &updates).map(|ok| Some((ok, mandatory)))
     })
     .await;
     match result {
         Ok(None) => log::info!("[store_update] auto: sin updates"),
-        Ok(Some(false)) => log::info!("[store_update] auto: la Store no permite descarga silenciosa ahora"),
-        Ok(Some(true)) => {
-            let body = serde_json::json!({ "downloaded_at_ms": chrono::Utc::now().timestamp_millis() });
+        Ok(Some((false, _))) => log::info!("[store_update] auto: la Store no permite descarga silenciosa ahora"),
+        Ok(Some((true, mandatory))) => {
+            let body = serde_json::json!({
+                "downloaded_at_ms": chrono::Utc::now().timestamp_millis(),
+                "mandatory": mandatory,
+            });
             if let Err(e) = std::fs::write(&marker, body.to_string()) {
                 log::warn!("[store_update] no se pudo escribir el marcador: {e}");
             }
@@ -339,6 +452,7 @@ async fn try_apply_staged(app: &tauri::AppHandle, trigger: ApplyTrigger) {
         main_visible: app
             .get_webview_window("main")
             .map_or(false, |w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)),
+        mandatory: marker_mandatory(&marker),
     };
     if !may_apply(&inputs) {
         log::info!("[store_update] auto: update listo, esperando momento seguro ({:?})", inputs);
@@ -547,7 +661,35 @@ mod tests {
             batch_processing: false,
             jornada_in_window: false,
             main_visible: false,
+            mandatory: false,
         }
+    }
+
+    #[test]
+    fn obligatorio_se_instala_en_jornada_y_con_la_ventana_visible_pero_nunca_grabando() {
+        let i = ApplyInputs { mandatory: true, jornada_in_window: true, main_visible: true, ..inputs(ApplyTrigger::Idle) };
+        assert!(may_apply(&i));
+        assert!(!may_apply(&ApplyInputs { phase_idle: false, ..i }));
+        assert!(!may_apply(&ApplyInputs { batch_processing: true, ..i }));
+    }
+
+    #[test]
+    fn la_retencion_vence_y_cero_es_sin_retencion() {
+        assert!(!hold_active_at(0, 1_000));
+        assert!(hold_active_at(2_000, 1_000));
+        assert!(!hold_active_at(2_000, 2_000));
+    }
+
+    #[test]
+    fn marcador_viejo_sin_campo_no_es_obligatorio() {
+        let dir = std::env::temp_dir().join(format!("maity-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(STAGED_MARKER);
+        std::fs::write(&p, r#"{"downloaded_at_ms":1}"#).unwrap();
+        assert!(!marker_mandatory(&p));
+        std::fs::write(&p, r#"{"downloaded_at_ms":1,"mandatory":true}"#).unwrap();
+        assert!(marker_mandatory(&p));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

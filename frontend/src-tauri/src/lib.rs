@@ -883,7 +883,9 @@ pub fn run() {
                     if !first_ready {
                         return;
                     }
-                    if at_boot {
+                    // Update OBLIGATORIO al abrir (store_update.rs): el diálogo tiene que
+                    // verse antes de que la jornada grabe, aunque sea arranque por boot.
+                    if at_boot && !store_update::mandatory_wants_foreground() {
                         // Visible en taskbar de Windows pero no en pantalla. El usuario puede
                         // clickear el ícono para restaurarla cuando quiera.
                         let _ = window.minimize();
@@ -907,7 +909,9 @@ pub fn run() {
                         MAIN_WINDOW_PLACEMENT_DONE.store(true, Ordering::SeqCst);
                         let _ = window.show();
                         logging::telemetry::window_shown::note_fallback_shown(&app_handle_for_fallback);
-                        if STARTED_AT_BOOT.load(Ordering::Relaxed) {
+                        if STARTED_AT_BOOT.load(Ordering::Relaxed)
+                            && !store_update::mandatory_wants_foreground()
+                        {
                             let _ = window.minimize();
                         } else {
                             let _ = window.set_focus();
