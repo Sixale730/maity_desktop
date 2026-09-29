@@ -1166,6 +1166,11 @@ pub fn run() {
             // disparadores aún no insertan filas (llegan en F3).
             audio::transcription::batch::planner::spawn(_app.handle().clone());
 
+            // Auto-update silencioso del canal Store: descarga en segundo plano e
+            // instala al abrir o en reposo fuera de la jornada (store_update.rs).
+            // No-op fuera de un paquete firmado por la Store.
+            store_update::spawn_auto_updater(_app.handle().clone());
+
             // Panics → outbox: hook encadenado (el de main.rs sigue mandando a
             // tracing + Sentry) que escribe a un .jsonl síncrono; los panics
             // del proceso ANTERIOR se importan aquí y la drenadora los sube.

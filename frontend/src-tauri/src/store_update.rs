@@ -64,6 +64,77 @@ pub fn map_outcome(state: i32) -> StoreInstallOutcome {
     }
 }
 
+// ── Auto-update silencioso (estilo VS Code/Steam, sep-2026) ─────────────────────
+//
+// Maity vive en la bandeja todo el día y la Store NO reemplaza un MSIX en
+// ejecución, así que su auto-update casi nunca tenía ventana (incidente 09-29:
+// "dice actualizado; solo al cerrar Maity la Store ofrece Actualizar"). Aquí:
+//  1. Cada `AUTO_CHECK_EVERY` se pregunta a la Store y, si hay update, se DESCARGA
+//     en silencio (`TrySilentDownloadStorePackageUpdatesAsync`, sin UI) y se deja
+//     el marcador `store-update-staged.json`.
+//  2. Con marcador, se INSTALA en silencio en el primer momento seguro
+//     (`may_apply`): al abrir la app (antes de que la jornada arranque) o, con la
+//     app corriendo, en reposo, fuera de la jornada y con la main oculta. Windows
+//     cierra Maity y la reabre gracias a `RegisterApplicationRestart` (sólo para
+//     updates: sin crash/hang/reboot).
+// El aviso con botón ("Actualizar ahora", `store_install_updates`) sigue igual para
+// quien tenga la ventana abierta.
+
+/// Qué disparó el intento de instalación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApplyTrigger {
+    /// Primer tick tras abrir la app: el usuario (o el boot) acaba de lanzarla.
+    Startup,
+    /// Tick periódico con la app ya en uso.
+    Idle,
+}
+
+impl ApplyTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            ApplyTrigger::Startup => "startup",
+            ApplyTrigger::Idle => "idle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ApplyInputs {
+    pub trigger: ApplyTrigger,
+    /// `recording_phase == Idle` (ni grabando, ni arrancando, ni en post-proceso).
+    pub phase_idle: bool,
+    /// Hay un job del lote en `processing` (Parakeet transcribiendo).
+    pub batch_processing: bool,
+    /// Jornada habilitada y dentro de su horario.
+    pub jornada_in_window: bool,
+    /// La main está visible (el usuario la puede estar usando).
+    pub main_visible: bool,
+}
+
+/// Pura. ¿Se puede cerrar Maity para instalar ya? Al arrancar basta con estar en
+/// reposo: la app se acaba de abrir y reabrirla a los segundos es justo lo que se
+/// pide ("al abrir se aplica sola"). Con la app en uso además hace falta estar
+/// fuera de la jornada y con la ventana oculta: nunca se cierra en la cara.
+pub(crate) fn may_apply(i: &ApplyInputs) -> bool {
+    if !i.phase_idle || i.batch_processing {
+        return false;
+    }
+    match i.trigger {
+        ApplyTrigger::Startup => true,
+        ApplyTrigger::Idle => !i.jornada_in_window && !i.main_visible,
+    }
+}
+
+/// Pura. Línea de comando con la que Windows reabre Maity tras instalar. Si el
+/// usuario abrió la app a mano, vuelve visible; en cualquier otro caso vuelve a la
+/// bandeja como en el boot (`--autostart`).
+pub(crate) fn relaunch_args(trigger: ApplyTrigger, started_at_boot: bool) -> &'static str {
+    match trigger {
+        ApplyTrigger::Startup if !started_at_boot => "",
+        _ => "--autostart",
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
@@ -123,6 +194,224 @@ mod imp {
             .map_err(|e| format!("OverallState() falló: {e}"))?;
         Ok(map_outcome(state.0))
     }
+
+    /// Descarga sin UI. `Ok(false)` si la Store no permite descarga silenciosa
+    /// (red medida, política) — se reintenta en el siguiente ciclo.
+    pub fn silent_download(ctx: &StoreContext, updates: &IVectorView<StorePackageUpdate>) -> Result<bool, String> {
+        if !ctx.CanSilentlyDownloadStorePackageUpdates().unwrap_or(false) {
+            return Ok(false);
+        }
+        let result = ctx
+            .TrySilentDownloadStorePackageUpdatesAsync(updates)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("TrySilentDownloadStorePackageUpdatesAsync falló: {e}"))?;
+        let state = result.OverallState().map_err(|e| format!("OverallState() falló: {e}"))?;
+        match map_outcome(state.0) {
+            StoreInstallOutcome::Completed => Ok(true),
+            StoreInstallOutcome::Error(e) => Err(e),
+            other => Err(format!("descarga no completada: {other:?}")),
+        }
+    }
+
+    /// Instala sin UI. Si se completa, Windows cierra Maity antes de volver aquí.
+    pub fn silent_install(ctx: &StoreContext, updates: &IVectorView<StorePackageUpdate>) -> Result<StoreInstallOutcome, String> {
+        let result = ctx
+            .TrySilentDownloadAndInstallStorePackageUpdatesAsync(updates)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("TrySilentDownloadAndInstallStorePackageUpdatesAsync falló: {e}"))?;
+        let state = result.OverallState().map_err(|e| format!("OverallState() falló: {e}"))?;
+        Ok(map_outcome(state.0))
+    }
+
+    /// Pide a Windows reabrir Maity SOLO cuando la cierra un update (flags sin
+    /// crash/hang/reboot: no cambia qué pasa ante un crash o un reinicio del SO).
+    pub fn register_restart_for_update(args: &str) {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Recovery::{
+            RegisterApplicationRestart, RESTART_NO_CRASH, RESTART_NO_HANG, RESTART_NO_REBOOT,
+        };
+        let flags = RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT;
+        if let Err(e) = unsafe { RegisterApplicationRestart(&HSTRING::from(args), flags) } {
+            log::warn!("[store_update] RegisterApplicationRestart falló: {e}");
+        }
+    }
+}
+
+const STAGED_MARKER: &str = "store-update-staged.json";
+/// Cada cuánto se pregunta a la Store (la descarga es lo caro; la consulta no).
+const AUTO_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
+/// Cadencia con la que se reevalúa si ya es momento seguro de instalar.
+const AUTO_TICK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Primer intento tras abrir: la DB ya está (setup la inicializa antes de este
+/// spawn) y la jornada aún no graba — necesita la sesión que el webview restaura
+/// segundos después, y su loop arranca a evaluar al instante. Con más espera el
+/// intento "al abrir" encontraba casi siempre la jornada grabando.
+const STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+/// Primera consulta a la Store: después del primer intento de instalación.
+const FIRST_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+fn staged_marker_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    app.path().app_data_dir().ok().map(|d| d.join(STAGED_MARKER))
+}
+
+/// Arranca el auto-update silencioso. No-op fuera de un paquete firmado por la Store.
+pub fn spawn_auto_updater(app: tauri::AppHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        if !crate::utils::is_running_under_package_identity()
+            || !is_store_signed(crate::utils::package_signature_kind())
+        {
+            log::info!("[store_update] auto-update inactivo (sin firma de la Store)");
+            return;
+        }
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(STARTUP_DELAY).await;
+            try_apply_staged(&app, ApplyTrigger::Startup).await;
+            tokio::time::sleep(FIRST_CHECK_DELAY.saturating_sub(STARTUP_DELAY)).await;
+            let mut last_check: Option<std::time::Instant> = None;
+            loop {
+                if last_check.map_or(true, |t| t.elapsed() >= AUTO_CHECK_EVERY) {
+                    last_check = Some(std::time::Instant::now());
+                    check_and_download(&app).await;
+                }
+                try_apply_staged(&app, ApplyTrigger::Idle).await;
+                tokio::time::sleep(AUTO_TICK).await;
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn check_and_download(app: &tauri::AppHandle) {
+    let Some(marker) = staged_marker_path(app) else { return };
+    if marker.exists() {
+        return; // ya descargado; solo falta el momento de instalar
+    }
+    let Ok(hwnd) = imp::main_hwnd(app) else { return };
+    let result = crate::startup_task::with_mta(move || {
+        let ctx = imp::store_context(hwnd)?;
+        let updates = imp::pending_updates(&ctx)?;
+        if updates.Size().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        imp::silent_download(&ctx, &updates).map(Some)
+    })
+    .await;
+    match result {
+        Ok(None) => log::info!("[store_update] auto: sin updates"),
+        Ok(Some(false)) => log::info!("[store_update] auto: la Store no permite descarga silenciosa ahora"),
+        Ok(Some(true)) => {
+            let body = serde_json::json!({ "downloaded_at_ms": chrono::Utc::now().timestamp_millis() });
+            if let Err(e) = std::fs::write(&marker, body.to_string()) {
+                log::warn!("[store_update] no se pudo escribir el marcador: {e}");
+            }
+            log::info!("[store_update] auto: update descargado, pendiente de instalar");
+            emit_auto(app, "downloaded", None, crate::logging::telemetry::status::TelemetryStatus::Ok, None).await;
+        }
+        Err(e) => {
+            log::warn!("[store_update] auto: descarga falló: {e}");
+            emit_auto(app, "download_failed", None, crate::logging::telemetry::status::TelemetryStatus::Error, Some(&e)).await;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn try_apply_staged(app: &tauri::AppHandle, trigger: ApplyTrigger) {
+    use crate::logging::telemetry::status::TelemetryStatus;
+    use tauri::Manager;
+    let Some(marker) = staged_marker_path(app) else { return };
+    if !marker.exists() {
+        return;
+    }
+    let phase = crate::audio::recording_phase::current_phase();
+    let (_, jornada) =
+        crate::scheduled_recording::status_snapshot::heartbeat_fields(phase, chrono::Local::now().naive_local());
+    let inputs = ApplyInputs {
+        trigger,
+        phase_idle: phase == crate::audio::recording_phase::RecordingPhase::Idle,
+        batch_processing: batch_processing(app).await,
+        jornada_in_window: jornada.map_or(false, |j| j.enabled && j.in_window),
+        main_visible: app
+            .get_webview_window("main")
+            .map_or(false, |w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)),
+    };
+    if !may_apply(&inputs) {
+        log::info!("[store_update] auto: update listo, esperando momento seguro ({:?})", inputs);
+        return;
+    }
+    let Ok(hwnd) = imp::main_hwnd(app) else { return };
+    let args = relaunch_args(trigger, crate::STARTED_AT_BOOT.load(std::sync::atomic::Ordering::Relaxed));
+    // Fila ANTES de instalar: si se completa, Windows mata el proceso sin más.
+    emit_auto(app, "install_started", Some(trigger), TelemetryStatus::Ok, None).await;
+    let marker_for_mta = marker.clone();
+    let outcome = crate::startup_task::with_mta(move || {
+        let ctx = imp::store_context(hwnd)?;
+        let updates = imp::pending_updates(&ctx)?;
+        if updates.Size().unwrap_or(0) == 0 {
+            // La Store ya lo aplicó con la app cerrada: marcador obsoleto.
+            let _ = std::fs::remove_file(&marker_for_mta);
+            return Ok(StoreInstallOutcome::NoUpdates);
+        }
+        imp::register_restart_for_update(args);
+        crate::logging::telemetry::lifecycle::record_update_intent("store_auto", None);
+        imp::silent_install(&ctx, &updates)
+    })
+    .await;
+    if !matches!(outcome, Ok(StoreInstallOutcome::Completed)) {
+        crate::logging::telemetry::lifecycle::clear_update_intent();
+    }
+    match outcome {
+        Ok(StoreInstallOutcome::Completed) => log::info!("[store_update] auto: instalado"),
+        Ok(StoreInstallOutcome::NoUpdates) => {
+            log::info!("[store_update] auto: marcador obsoleto, la Store ya lo había aplicado");
+        }
+        Ok(other) => {
+            let msg = format!("{other:?}");
+            log::warn!("[store_update] auto: instalación no completada: {msg}");
+            emit_auto(app, "install_failed", Some(trigger), TelemetryStatus::Error, Some(&msg)).await;
+        }
+        Err(e) => {
+            log::warn!("[store_update] auto: instalación falló: {e}");
+            emit_auto(app, "install_failed", Some(trigger), TelemetryStatus::Error, Some(&e)).await;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn batch_processing(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    let Some(state) = app.try_state::<crate::state::AppState>() else { return false };
+    let pool = state.db_manager.pool().clone();
+    crate::database::repositories::batch_queue::BatchQueueRepository::processing_count(&pool)
+        .await
+        .map(|n| n > 0)
+        // Sin poder leer la cola, no se arriesga un job a medias.
+        .unwrap_or(true)
+}
+
+#[cfg(target_os = "windows")]
+async fn emit_auto(
+    app: &tauri::AppHandle,
+    stage: &str,
+    trigger: Option<ApplyTrigger>,
+    status: crate::logging::telemetry::status::TelemetryStatus,
+    error: Option<&str>,
+) {
+    crate::logging::telemetry::emit::emit_event(
+        app,
+        crate::logging::telemetry::context::process_session_id(),
+        crate::logging::telemetry::catalog::UPDATE_STORE_AUTO,
+        serde_json::json!({ "stage": stage, "trigger": trigger.map(ApplyTrigger::as_str) }),
+        Some(status),
+        error,
+        None,
+    )
+    .await;
 }
 
 /// ¿La Store tiene una versión nueva de Maity para esta instalación?
@@ -188,6 +477,9 @@ pub async fn store_install_updates(app: tauri::AppHandle) -> Result<StoreInstall
             // cierra Maity sin `RunEvent::Exit` propio y el siguiente `app.start`
             // reporta `prev_exit_reason: update` / `store_api`. Síncrona: OK en MTA.
             crate::logging::telemetry::lifecycle::record_update_intent("store_api", None);
+            // Sin esto Windows cierra Maity y no la reabre: el usuario pidió
+            // actualizar con la ventana abierta, así que vuelve visible.
+            imp::register_restart_for_update("");
             imp::install(&ctx, &updates)
         })
         .await;
@@ -246,6 +538,46 @@ mod tests {
         .unwrap();
         assert_eq!(json["signatureKind"], "developer");
         assert!(json.get("version").is_none(), "la API no conoce la versión nueva");
+    }
+
+    fn inputs(trigger: ApplyTrigger) -> ApplyInputs {
+        ApplyInputs {
+            trigger,
+            phase_idle: true,
+            batch_processing: false,
+            jornada_in_window: false,
+            main_visible: false,
+        }
+    }
+
+    #[test]
+    fn nunca_se_instala_grabando_ni_con_un_job_del_lote_a_medias() {
+        for trigger in [ApplyTrigger::Startup, ApplyTrigger::Idle] {
+            assert!(may_apply(&inputs(trigger)));
+            assert!(!may_apply(&ApplyInputs { phase_idle: false, ..inputs(trigger) }));
+            assert!(!may_apply(&ApplyInputs { batch_processing: true, ..inputs(trigger) }));
+        }
+    }
+
+    #[test]
+    fn al_abrir_se_instala_aunque_sea_horario_de_jornada_o_la_ventana_se_vea() {
+        let i = ApplyInputs { jornada_in_window: true, main_visible: true, ..inputs(ApplyTrigger::Startup) };
+        assert!(may_apply(&i));
+    }
+
+    #[test]
+    fn en_uso_solo_fuera_de_la_jornada_y_con_la_ventana_oculta() {
+        let t = ApplyTrigger::Idle;
+        assert!(!may_apply(&ApplyInputs { jornada_in_window: true, ..inputs(t) }));
+        assert!(!may_apply(&ApplyInputs { main_visible: true, ..inputs(t) }));
+    }
+
+    #[test]
+    fn reabre_visible_solo_si_el_usuario_la_abrio_a_mano() {
+        assert_eq!(relaunch_args(ApplyTrigger::Startup, false), "");
+        assert_eq!(relaunch_args(ApplyTrigger::Startup, true), "--autostart");
+        assert_eq!(relaunch_args(ApplyTrigger::Idle, false), "--autostart");
+        assert_eq!(relaunch_args(ApplyTrigger::Idle, true), "--autostart");
     }
 
     #[test]

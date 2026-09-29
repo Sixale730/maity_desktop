@@ -41,6 +41,9 @@ pub const STT_ENGINE_LIFECYCLE: &str = "stt.engine_lifecycle";
 pub const STT_BATCH_JOB: &str = "stt.batch_job";
 pub const STT_BATCH_DEFERRED: &str = "stt.batch_deferred";
 
+// ── Auto-update silencioso del canal Store (emisor: Rust, `store_update.rs`) ──
+pub const UPDATE_STORE_AUTO: &str = "update.store_auto";
+
 // ── App / salud (emisor: platformLogger; `app.error` también Rust vía
 //    panics.rs, `health.heartbeat` también Rust vía mem_sampler.rs;
 //    `coach.session_summary` SOLO Rust vía coach/live_feedback.rs::stop) ──

@@ -39,6 +39,9 @@ export const TELEMETRY_EVENTS = {
   STT_BATCH_JOB: 'stt.batch_job',
   STT_BATCH_DEFERRED: 'stt.batch_deferred',
 
+  // ── Auto-update silencioso del canal Store (emisor: Rust, store_update.rs) ──
+  UPDATE_STORE_AUTO: 'update.store_auto',
+
   // ── App / salud (emisor: platformLogger; app.error también Rust vía panics.rs;
   //    coach.session_summary SOLO Rust vía coach/live_feedback.rs::stop) ──
   APP_OPEN: 'app.open',

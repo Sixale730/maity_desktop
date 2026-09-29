@@ -275,6 +275,17 @@ impl BatchQueueRepository {
         Ok(n)
     }
 
+    /// Jobs transcribiéndose ahora mismo (cualquier usuario). Lo consulta el
+    /// auto-update de la Store para no cerrar la app con un job a medias.
+    pub async fn processing_count(pool: &SqlitePool) -> Result<i64, SqlxError> {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM batch_transcription_queue WHERE status = 'processing'",
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok(n)
+    }
+
     pub async fn get_by_id(
         pool: &SqlitePool,
         id: i64,
