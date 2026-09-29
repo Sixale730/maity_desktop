@@ -305,6 +305,10 @@ windows = { version = "0.58", features = [
     # RegisterApplicationRestart: Windows reabre Maity tras aplicar un update de la
     # Store (store_update.rs). kernel32, de sistema.
     "Win32_System_Recovery",
+    # Presencia para el gate del lote (batch/presence.rs): GetLastInputInfo +
+    # GetTickCount. user32/kernel32, de sistema.
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemInformation",
 ] }
 # Lectura/escritura del registro de Windows para detectar y limpiar la instalación
 # rival (NSIS de descarga directa) cuando Maity corre bajo MSIX/Store. Ver rival_install.rs.

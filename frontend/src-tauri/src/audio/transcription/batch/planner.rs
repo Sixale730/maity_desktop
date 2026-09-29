@@ -90,6 +90,9 @@ pub(crate) struct GateInputs {
     /// `true` = la grabación activa es streaming (consume el motor).
     pub recording_uses_stt: bool,
     pub drain: bool,
+    /// La persona no está frente a la PC (`presence::user_away`): sin entrada ni
+    /// voz ≥10 min. Con esto la presión `Elevated` y el headroom no difieren.
+    pub user_away: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +118,10 @@ pub(crate) fn required_headroom_mb(model_loaded: bool) -> u64 {
 /// - Normal: presión `Normal`, headroom suficiente y CPU < 80 %.
 /// - `None` en avail/cpu = sin datos del sampler todavía → fail-open (coherente
 ///   con `pressure_level()`, que devuelve `Normal` antes del primer tick).
+/// - Persona ausente (`user_away`): la presión `Elevated` y el headroom dejan de
+///   diferir — el pico de ~4 min cae cuando nadie usa la máquina. Es lo que deja
+///   transcribir durante el día en las de 8 GB, que viven en `Elevated`.
+///   `Critical` y el CPU siguen difiriendo.
 pub(crate) fn gate(i: &GateInputs) -> GateDecision {
     if i.recording_active && i.recording_uses_stt {
         return GateDecision::Defer("streaming_active");
@@ -125,11 +132,11 @@ pub(crate) fn gate(i: &GateInputs) -> GateDecision {
         }
         return GateDecision::Go;
     }
-    if i.pressure > PressureLevel::Normal {
+    if i.pressure >= PressureLevel::Critical || (i.pressure > PressureLevel::Normal && !i.user_away) {
         return GateDecision::Defer("pressure");
     }
     if let Some(avail) = i.sys_avail_mb {
-        if avail < required_headroom_mb(i.model_loaded) {
+        if avail < required_headroom_mb(i.model_loaded) && !i.user_away {
             return GateDecision::Defer("headroom");
         }
     }
@@ -393,6 +400,21 @@ async fn collect_gate_inputs() -> GateInputs {
         recording_active: recording_phase::current_phase() != RecordingPhase::Idle,
         recording_uses_stt: crate::audio::transcription::engine::active_recording_uses_stt(),
         drain: DRAIN.load(Ordering::SeqCst),
+        user_away: super::presence::user_away(),
+    }
+}
+
+/// Qué rama del gate dejó pasar el job (telemetría de `stt.batch_job`).
+pub(crate) fn gate_path(i: &GateInputs) -> &'static str {
+    if i.drain {
+        "drain"
+    } else if i.user_away
+        && (i.pressure > PressureLevel::Normal
+            || i.sys_avail_mb.is_some_and(|a| a < required_headroom_mb(i.model_loaded)))
+    {
+        "away"
+    } else {
+        "normal"
     }
 }
 
@@ -432,6 +454,7 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
             }
             GateDecision::Go => clear_defer_latch(),
         }
+        let path = gate_path(&inputs);
 
         if !BatchQueueRepository::claim(&pool, job.id).await.unwrap_or(false) {
             continue;
@@ -460,19 +483,19 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
                     SegmentOutcome::Saved(meeting_id) => {
                         let _ = BatchQueueRepository::complete(&pool, job.id, "done").await;
                         emit_status(app, &job.folder_path, Some(&meeting_id), "ready", Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved").await;
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved").await;
                     }
                     SegmentOutcome::Discarded => {
                         let _ = BatchQueueRepository::complete(&pool, job.id, "discarded").await;
                         emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded").await;
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded").await;
                     }
                     SegmentOutcome::Failed => {
                         let _ = BatchQueueRepository::fail(&pool, job.id, "finalize_failed", MAX_ATTEMPTS).await;
                         failed_this_pass.push(job.id);
                         let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
                         emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed").await;
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed").await;
                     }
                 }
             }
@@ -482,7 +505,7 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
                 failed_this_pass.push(job.id);
                 let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
                 emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind));
-                emit_batch_job(app, &job.trigger_kind, recovered, TelemetryStatus::Error, job.attempts + 1, None, "transcribe_failed").await;
+                emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "transcribe_failed").await;
             }
         }
     }
@@ -573,6 +596,7 @@ fn emit_status<R: Runtime>(
 async fn emit_batch_job<R: Runtime>(
     app: &AppHandle<R>,
     trigger: &str,
+    gate: &str,
     recovered: bool,
     status: TelemetryStatus,
     attempts: i64,
@@ -582,6 +606,7 @@ async fn emit_batch_job<R: Runtime>(
     let payload = match metrics {
         Some(m) => serde_json::json!({
             "trigger": trigger,
+            "gate": gate,
             "recovered": recovered,
             "attempts": attempts,
             "outcome": outcome,
@@ -594,6 +619,7 @@ async fn emit_batch_job<R: Runtime>(
         }),
         None => serde_json::json!({
             "trigger": trigger,
+            "gate": gate,
             "recovered": recovered,
             "attempts": attempts,
             "outcome": outcome,
@@ -664,13 +690,50 @@ mod tests {
             recording_active: false,
             recording_uses_stt: true,
             drain: false,
+            user_away: false,
         }
+    }
+
+    /// Laptop de 8 GB del piloto: ~700 MB libres, presión Elevated sostenida.
+    fn ocho_gb() -> GateInputs {
+        GateInputs { pressure: PressureLevel::Elevated, sys_avail_mb: Some(700), ..libre() }
     }
 
     #[test]
     fn gate_tabla() {
         use GateDecision::*;
-        let casos: [(&str, GateInputs, GateDecision); 14] = [
+        let casos: [(&str, GateInputs, GateDecision); 20] = [
+            ("8 GB con la persona presente difiere", ocho_gb(), Defer("pressure")),
+            (
+                "8 GB con la persona ausente transcribe",
+                GateInputs { user_away: true, ..ocho_gb() },
+                Go,
+            ),
+            (
+                "ausente NO ignora Critical",
+                GateInputs { user_away: true, pressure: PressureLevel::Critical, ..ocho_gb() },
+                Defer("pressure"),
+            ),
+            (
+                "ausente con presión Normal ignora el headroom",
+                GateInputs { user_away: true, sys_avail_mb: Some(1200), ..libre() },
+                Go,
+            ),
+            (
+                "ausente NO ignora el CPU",
+                GateInputs { user_away: true, cpu_pct: Some(90.0), ..ocho_gb() },
+                Defer("cpu"),
+            ),
+            (
+                "ausente con streaming activo difiere igual",
+                GateInputs {
+                    user_away: true,
+                    recording_active: true,
+                    recording_uses_stt: true,
+                    ..ocho_gb()
+                },
+                Defer("streaming_active"),
+            ),
             ("máquina libre", libre(), Go),
             (
                 "presión Elevated difiere",
@@ -747,6 +810,14 @@ mod tests {
         for (nombre, inputs, esperado) in casos {
             assert_eq!(gate(&inputs), esperado, "{}", nombre);
         }
+    }
+
+    #[test]
+    fn gate_path_distingue_la_rama_que_dejo_pasar() {
+        assert_eq!(gate_path(&libre()), "normal");
+        assert_eq!(gate_path(&GateInputs { user_away: true, ..libre() }), "normal", "máquina libre: no fue por ausencia");
+        assert_eq!(gate_path(&GateInputs { user_away: true, ..ocho_gb() }), "away");
+        assert_eq!(gate_path(&GateInputs { drain: true, user_away: true, ..ocho_gb() }), "drain");
     }
 
     #[test]
