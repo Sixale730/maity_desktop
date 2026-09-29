@@ -1,0 +1,7 @@
+# Audio real de llamadas, referencias y modelos: solo local, nunca al repo.
+data/
+models/
+out/
+.venv/
+.venv-export/
+__pycache__/
