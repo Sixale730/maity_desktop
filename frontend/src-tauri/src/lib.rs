@@ -758,9 +758,12 @@ pub fn run() {
         .setup(|_app| {
             log::info!("Application setup starting");
             log::info!(
-                "Default de transcripción: {} ({})",
-                if audio::recording_preferences::pilot_batch_build() { "batch" } else { "streaming" },
-                if audio::recording_preferences::pilot_batch_build() { "build piloto MAITY_PILOT_BATCH=1" } else { "build normal" }
+                "Transcripción: {}",
+                if audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH {
+                    "por lote forzado (en vivo deshabilitada por LIVE_TRANSCRIPTION_KILL_SWITCH)"
+                } else {
+                    "default batch (en vivo disponible para admins)"
+                }
             );
 
             // Origen de los `*_ms` de `app.window_shown` (#fixes-pre-0262): primera
@@ -1296,13 +1299,17 @@ pub fn run() {
                     // `live_feedback::start` a propósito; el modo sale de las
                     // preferencias (la verdad sellada por sesión no existe
                     // todavía en el arranque). `Err` al leerlas → Transcript
-                    // (el default histórico).
+                    // (el default histórico), salvo con la transcripción en
+                    // vivo deshabilitada: ahí no existe otro modo que el lote.
                     let coach_mode = match audio::recording_preferences::load_recording_preferences(
                         &app_for_sidecar,
                     )
                     .await
                     {
                         Ok(prefs) => crate::coach::CoachMode::from(prefs.effective_mode()),
+                        Err(_) if audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH => {
+                            crate::coach::CoachMode::Audio
+                        }
                         Err(_) => crate::coach::CoachMode::Transcript,
                     };
                     if !crate::coach::should_use_llm_tips(coach_mode) {

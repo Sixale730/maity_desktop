@@ -10,11 +10,13 @@
 > | F3 — Cablear disparadores (default sigue streaming) | ✅ cerrada | `4c38d37` |
 > | F4 — Frontend | ✅ cerrada | `9119753` |
 > | F5 — Coach por heurísticos de audio | ✅ cerrada | `9119753` |
-> | F6 — Flip del default a lote | pendiente | — |
+> | F6 — Flip del default a lote | ✅ cerrada (variante kill-switch, 2026-09-29) | ver § Fase 6 |
 >
 > Pendientes transversales: medición física F0c (pico de Parakeet en máquina de
 > 5-6 GB → calibra `BATCH_HEADROOM_MB`); WER sobre AAC 64k con
-> `batch_transcribe_folder` (precondición del flip).
+> `batch_transcribe_folder`. Eran precondiciones del flip; el 2026-09-29 producto
+> decidió flipear sin esperarlas (riesgo aceptado, se vigila con `stt.batch_job` /
+> `stt.batch_deferred`).
 
 ## Contexto
 
@@ -142,12 +144,27 @@ Detalle de reglas en `docs/COACH_LLM_ARCHITECTURE.md` § Apéndice "En modo LOTE
 - `USER_PAUSE_END_MS`=3000 se mide tras el hangover de 500 ms: silencio real efectivo 3.5 s (test de frontera).
 - Aceptado sin cambio: el warmup del sidecar lee el modo una vez por arranque; un cambio a lote a mitad de sesión deja Gemma residente hasta el idle-kill.
 
-## Fase 6 — Flip del default
+## Fase 6 — Flip a lote ✅ (variante kill-switch, 2026-09-29)
 
-- `default_transcription_mode()` → `"batch"`; Rust impone lote a non-admin aunque el JSON diga streaming (espejo de `forceParakeet`); admins conservan elección.
-- **Precondiciones del flip**: WER sobre AAC 64k aceptable (medición F1), pico de carga < headroom en tier Low confirmado (F0c), una jornada piloto interna con `stt.batch_job` limpia.
-- **Build PILOTO sin flip (sep-2026)**: compilar con `MAITY_PILOT_BATCH=1` hace que `recording_preferences::default_transcription_mode()` devuelva `"batch"` (solo el DEFAULT: una preferencia ya persistida manda; `build.rs` declara `rerun-if-env-changed`; el arranque loguea "Default de transcripción: batch (build piloto…)"). Así el MSIX de prueba de Poncho (0.2.59, 2026-09-10) graba en lote desde el primer arranque con cualquier cuenta, mientras el build de la Store y el de GitHub siguen en `streaming` hasta este flip. **Nunca compilar el paquete de la Store con la variable puesta** (ver `.claude/skills/store-msix/SKILL.md` § 3).
-- Actualizar `docs/TRANSCRIPTION_PIPELINE.md` y `docs/REGLAS_AUDIO_GRABACION.md`; marcar hallazgos cerrados en el artifact de la auditoría.
+**Decisión de producto (2026-09-29): la transcripción en vivo se DESHABILITA para todos, admins incluidos; toda grabación va por lote.** Va más allá del plan original ("admins conservan elección") y es temporal: el pipeline streaming se conserva intacto detrás de un kill-switch.
+
+- **`LIVE_TRANSCRIPTION_KILL_SWITCH = true`** (`audio/recording_preferences.rs`, patrón `DETECTOR_KILL_SWITCH`). Cambiar solo el default NO bastaba: `set_recording_preferences` reescribe el JSON entero en cada guardado (también `ConfigContext` al elegir dispositivo), así que casi todos los usuarios ya tenían `"streaming"` persistido.
+  - `is_batch_mode()` / `effective_mode()` → lote siempre; políticas puras `resolve_effective_mode(live_disabled, …)` y `session_is_batch_with(live_disabled, …)` tabuladas para ambos valores del switch.
+  - **Embudo** `initialize_recording`: `batch_mode = session_is_batch(prefs, auto_save)` (lote aunque las prefs no se puedan leer) y luego `auto_save = auto_save || batch_mode` — **el audio se guarda SIEMPRE** porque el lote transcribe desde los checkpoints. La preferencia guardada NO se reescribe: al apagar el switch cada usuario recupera su `auto_save` y su `transcription_mode`.
+  - Fallbacks que decían "streaming" con prefs ilegibles ahora dicen lote con el switch: `engine::warm_skipped_by_batch` (sin precarga del STT al login), `idle_unload` (sin prewarm de jornada), warmup del sidecar en `lib.rs` (`CoachMode::Audio`), `closing_segment_is_batch` del scheduler.
+- `default_transcription_mode()` → `"batch"` incondicional (el flip de F6 propiamente dicho; manda cuando el switch se apague).
+- **Build piloto retirado**: `pilot_batch_build()`, `MAITY_PILOT_BATCH` y su `rerun-if-env-changed` en `build.rs` se borraron (el default ya es lote en todo build). El log de arranque dice "Transcripción: por lote forzado (en vivo deshabilitada por LIVE_TRANSCRIPTION_KILL_SWITCH)".
+- **Espejo TS** `frontend/src/lib/liveTranscriptionSwitch.ts::LIVE_TRANSCRIPTION_DISABLED` (módulo propio para poder mockearlo en tests; guard de paridad `liveTranscriptionSwitch.fitness.test.ts`). Consumidores:
+  - `lib/transcriptionMode.ts` → `'batch'` sin IPC ⇒ `summaryModelNeeded()` falso ⇒ **Gemma no se descarga para nadie**.
+  - `RecordingSettings` oculta el select de modo (también a admins) y el switch "Guardar Grabaciones de Audio"; la ubicación de guardado se muestra siempre.
+  - `useRecordingStop`: sin `recording-stopped` fresco o sin campo en el payload ⇒ **lote** (`fallbackStopMode()`); un `streaming` explícito de Rust se sigue respetando.
+  - `useRecordingStart.checkTranscriptionReady` valida SOLO Parakeet en disco (el motor del lote), sin mirar el provider de Ajustes (un admin con Deepgram/Canary ya no se valida contra un motor que no se usa).
+  - `TranscriptPanel` monta siempre `BatchRecordingHero` (sin parpadeo de la vista en vivo antes del primer sync ni durante el stop).
+  - `TranscriptSettings` muestra un aviso: el motor elegido no se usa mientras el switch esté activo. Copy de onboarding/registro sin "tiempo real".
+- **Consecuencias aceptadas** (ya decididas en F5, ahora para todos): coach en vivo solo por heurísticos de audio, sin tips LLM ni sidecar Gemma; motor siempre Parakeet local; preferencias de provider (Deepgram, etc.) sin efecto.
+- **Precondiciones del flip que quedaron pendientes** (riesgo aceptado por producto): WER sobre AAC 64k (medición F1), pico de carga < headroom en tier Low (F0c), jornada piloto interna con `stt.batch_job` limpia. Vigilar `stt.batch_job` (status error/partial) y `stt.batch_deferred` en `maity.platform_logs` tras el despliegue.
+- **Reactivar el streaming**: `LIVE_TRANSCRIPTION_KILL_SWITCH = false` en Rust Y `LIVE_TRANSCRIPTION_DISABLED = false` en TS (el fitness test falla si divergen). Vuelven el select de modo para admins (default `batch`), el switch de guardado y los fallbacks históricos; los tests de la rama streaming siguen vivos con el switch mockeado a `false`.
+- Hallazgos de la auditoría: NO se cierran (#04, #13, #29, #30 quedan sin consumidor mientras el switch esté activo, pero el código streaming sigue existiendo).
 
 ---
 
@@ -161,7 +178,7 @@ Detalle de reglas en `docs/COACH_LLM_ARCHITECTURE.md` § Apéndice "En modo LOTE
 
 ## Orden de entrega
 
-F0 → F1 → F2 → F3 → F4 → F5 → F6. Cada fase compila y embarca sola con streaming como default hasta F6. Build obligatorio por fase: `cd frontend && pnpm run tauri:build:debug` exit 0. Tras cada fase: actualizar este doc (tabla de estado) y los docs del área tocada.
+F0 → F1 → F2 → F3 → F4 → F5 → F6. Cada fase compiló y embarcó sola con streaming como default hasta F6 (2026-09-29: lote forzado para todos por kill-switch). Build obligatorio por fase: `cd frontend && pnpm run tauri:build:debug` exit 0. Tras cada fase: actualizar este doc (tabla de estado) y los docs del área tocada.
 
 ## Issues de la auditoría después de la migración completa
 

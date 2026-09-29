@@ -175,6 +175,7 @@ RecordingSaver WhisperEngine DeepgramProvider
 | **Canary** | Local, ONNX | `canary_engine/` | NVIDIA NeMo, mejor espanol (2.69% WER); opción solo admins |
 | **Deepgram** | Nube, WS | `transcription/deepgram_*.rs` | Via Cloudflare Worker proxy, Nova-3 |
 
+- **Transcripción EN VIVO DESHABILITADA (2026-09-29): toda grabación va por LOTE, para todos (admins incluidos).** Kill-switch `LIVE_TRANSCRIPTION_KILL_SWITCH` (`audio/recording_preferences.rs`) + espejo TS `lib/liveTranscriptionSwitch.ts` (guard `liveTranscriptionSwitch.fitness.test.ts`: reactivar = los DOS a `false`). Ignora el `transcription_mode` persistido y **fuerza `auto_save`** (el lote transcribe desde los checkpoints); motor siempre Parakeet local, coach solo por audio, Gemma no se descarga. El pipeline streaming se conserva intacto — no borrarlo. Detalle: `docs/PLAN_MIGRACION_LOTE.md` § Fase 6.
 - **GPU en los motores ONNX: CPU por defecto, DirectML opt-in (`--features onnx-directml`), DirectX en delay-load (#33).** Leer `docs/ONNX_EXECUTION_PROVIDERS.md` ANTES de "optimizar un modelo con GPU"; no quitar el `/DELAYLOAD` de `build.rs` "porque el feature ya está apagado" — son capas independientes. Guard: `frontend/scripts/lint-exe-imports.js`.
 - **El motor STT se carga sólo con sesión + registro (`ensure_stt_warm`) y se descarga en logout y en reposo tier Low (#02).** NO devolver la precarga al `setup()` de `lib.rs`. Detalle (STT_WARM_LOCK, PRELOADED_ENGINE, reciclado, idle_unload): `docs/TRANSCRIPTION_PIPELINE.md` § Ciclo de vida del motor STT.
 

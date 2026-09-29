@@ -10,6 +10,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
+import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch';
 import { useMemo } from 'react';
 
 /**
@@ -44,7 +45,10 @@ export function TranscriptPanel({
   // el hueco lo llena `BatchRecordingHero` (temporizador + barras por canal +
   // Ritmo/tiempo de palabra + último tip): el texto de "transcribiendo al
   // finalizar" solo dejaba la pantalla vacía toda la sesión.
-  const isBatchLive = isRecording && transcriptionMode === 'batch';
+  // Con la transcripción en vivo deshabilitada TODA sesión es lote: el hero va
+  // siempre, también antes del primer sync del modo (que llega por poll) y en la
+  // ventana del stop, donde la vista en vivo diría "ver la transcripción en vivo".
+  const isBatchLive = LIVE_TRANSCRIPTION_DISABLED || (isRecording && transcriptionMode === 'batch');
 
   // Convert transcripts to segments for virtualized view
   const segments = useMemo(() =>

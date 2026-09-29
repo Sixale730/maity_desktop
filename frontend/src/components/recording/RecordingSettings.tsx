@@ -12,6 +12,7 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 import { useUserRole } from '@/hooks/useUserRole';
 import { stripDeviceTypeSuffix } from '@/lib/deviceName';
 import { resetTranscriptionModeCache } from '@/lib/transcriptionMode';
+import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch';
 
 export type { RecordingPreferences };
 
@@ -39,10 +40,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   // `true` SOLO tras un `get_recording_preferences` exitoso. El literal inicial
   // de arriba no trae `transcription_mode` (ni cualquier campo futuro) y
   // `set_recording_preferences` REEMPLAZA el objeto entero: si la carga falla y
-  // el usuario guarda, el campo ausente vuelve al default del build (que en un
-  // build piloto `MAITY_PILOT_BATCH=1` es `batch` — ver `types/audio.ts`). Sin
-  // carga exitosa no se guarda nada; el parche de `save_folder` del catch es
-  // sólo para pintar la ruta.
+  // el usuario guarda, el campo ausente vuelve al default de Rust y se pierde
+  // la elección previa del usuario. Sin carga exitosa no se guarda nada; el
+  // parche de `save_folder` del catch es sólo para pintar la ruta.
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
@@ -50,8 +50,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   // updateSelectedDevices se escribiría el JSON dos veces). Sin esto,
   // /settings guardaba pero el ConfigContext quedaba stale hasta reiniciar.
   const { setSelectedDevices } = useConfig();
-  // Modo de transcripción (F4/F5): opción SOLO para admins mientras el default
-  // siga en streaming (sin flip F6). Fail-closed: `roleKnown` evita pintar el
+  // Modo de transcripción (F4/F5): opción SOLO para admins, y oculta para todos
+  // mientras la transcripción en vivo esté deshabilitada
+  // (`LIVE_TRANSCRIPTION_DISABLED`). Fail-closed: `roleKnown` evita pintar el
   // control con el rol en el aire o con la RPC caída (issue #68).
   const { isAdmin, roleKnown } = useUserRole();
   // En lote el coach es por audio y nada consume el sidecar → el modelo de
@@ -279,23 +280,27 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         </div>
       )}
 
-      {/* Auto Save Toggle */}
-      <div className="flex items-center justify-between p-4 border rounded-lg">
-        <div className="flex-1">
-          <div className="font-medium">Guardar Grabaciones de Audio</div>
-          <div className="text-sm text-muted-foreground">
-            Guardar automáticamente archivos de audio al detener la grabación
+      {/* Auto Save Toggle. Oculto con la transcripción en vivo deshabilitada: el
+          lote transcribe desde el audio guardado, así que Rust lo guarda siempre
+          (ignora `auto_save=false`); la retención de abajo decide cuándo se libera. */}
+      {!LIVE_TRANSCRIPTION_DISABLED && (
+        <div className="flex items-center justify-between p-4 border rounded-lg">
+          <div className="flex-1">
+            <div className="font-medium">Guardar Grabaciones de Audio</div>
+            <div className="text-sm text-muted-foreground">
+              Guardar automáticamente archivos de audio al detener la grabación
+            </div>
           </div>
+          <Switch
+            checked={preferences.auto_save}
+            onCheckedChange={handleAutoSaveToggle}
+            disabled={prefsLocked}
+          />
         </div>
-        <Switch
-          checked={preferences.auto_save}
-          onCheckedChange={handleAutoSaveToggle}
-          disabled={prefsLocked}
-        />
-      </div>
+      )}
 
-      {/* Folder Location - Only shown when auto_save is enabled */}
-      {preferences.auto_save && (
+      {/* Folder Location - Only shown when audio is saved */}
+      {(preferences.auto_save || LIVE_TRANSCRIPTION_DISABLED) && (
         <div className="space-y-4">
           <div className="p-4 border border-border rounded-lg bg-muted">
             <div className="font-medium mb-2">Ubicación de Guardado</div>
@@ -323,7 +328,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       )}
 
       {/* Info when auto_save is disabled */}
-      {!preferences.auto_save && (
+      {!preferences.auto_save && !LIVE_TRANSCRIPTION_DISABLED && (
         <div className="p-4 border border-border rounded-lg bg-[#485df4]/10">
           <div className="text-sm text-foreground">
             La grabación de audio está deshabilitada. Habilita &quot;Guardar Grabaciones de Audio&quot; para guardar automáticamente el audio de tus reuniones.
@@ -415,8 +420,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         </div>
       </div>
 
-      {/* Modo de transcripción (F4/F5) — solo admins mientras el default sea streaming */}
-      {isAdmin && roleKnown && (
+      {/* Modo de transcripción (F4/F5) — solo admins, y oculto para todos mientras
+          la transcripción en vivo esté deshabilitada (toda grabación va por lote) */}
+      {!LIVE_TRANSCRIPTION_DISABLED && isAdmin && roleKnown && (
         <div className="p-4 border rounded-lg" data-testid="transcription-mode-setting">
           <div className="font-medium mb-1">Modo de Transcripción</div>
           <div className="text-sm text-muted-foreground mb-3">
@@ -425,7 +431,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
             IA llegan cuando la grabación se cierra.
           </div>
           <select
-            value={preferences.transcription_mode ?? 'streaming'}
+            value={preferences.transcription_mode ?? 'batch'}
             onChange={(e) =>
               handleTranscriptionModeChange(e.target.value === 'batch' ? 'batch' : 'streaming')
             }
@@ -440,7 +446,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
             En modo por lote el coach en vivo mide tiempo de palabra y monólogos por
             audio, sin tips de IA.
           </div>
-          {!preferences.auto_save && (preferences.transcription_mode ?? 'streaming') === 'batch' && (
+          {!preferences.auto_save && (preferences.transcription_mode ?? 'batch') === 'batch' && (
             <div className="mt-3 p-3 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 text-xs text-amber-800 dark:text-amber-300">
               Sin &quot;Guardar Grabaciones de Audio&quot; no hay qué transcribir después:
               las grabaciones se transcribirán en vivo aunque este modo diga &quot;por lote&quot;.

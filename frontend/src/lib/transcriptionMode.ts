@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { logger } from '@/lib/logger'
+import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch'
 
 export type TranscriptionMode = 'streaming' | 'batch'
 
@@ -17,6 +18,8 @@ interface PrefsLite {
  * Espejo de la decisión de `recording_helpers.rs` (F3): el lote sólo aplica si
  * la preferencia dice `batch` Y hay guardado de audio — sin `auto_save` no hay
  * checkpoints, así que no hay nada que transcribir después y Rust cae a streaming.
+ * Con la transcripción en vivo deshabilitada (`LIVE_TRANSCRIPTION_DISABLED`)
+ * `getTranscriptionMode` ni siquiera llega aquí: el único modo es el lote.
  */
 function resolveMode(prefs: PrefsLite | null | undefined): TranscriptionMode {
   if (!prefs) return 'streaming'
@@ -36,10 +39,14 @@ let generation = 0
 /**
  * Modo de transcripción EFECTIVO según las preferencias guardadas.
  *
- * Fail-closed a `'streaming'`: si no se pueden leer las preferencias se asume
- * el camino probado (y el que descarga Gemma), nunca el lote.
+ * Con `LIVE_TRANSCRIPTION_DISABLED` es `'batch'` siempre y sin IPC: Rust
+ * fuerza el lote para todos, lea lo que lea de las preferencias.
+ *
+ * Sin el switch, fail-closed a `'streaming'`: si no se pueden leer las
+ * preferencias se asume el camino probado (y el que descarga Gemma), nunca el lote.
  */
 export async function getTranscriptionMode(): Promise<TranscriptionMode> {
+  if (LIVE_TRANSCRIPTION_DISABLED) return 'batch'
   if (cached) return cached
   if (inFlight) return inFlight
   const myGeneration = generation
@@ -59,7 +66,10 @@ export async function getTranscriptionMode(): Promise<TranscriptionMode> {
   return inFlight
 }
 
-/** `true` sólo con `transcription_mode === 'batch'` y guardado de audio activo. */
+/**
+ * `true` con la transcripción en vivo deshabilitada; si no, sólo con
+ * `transcription_mode === 'batch'` y guardado de audio activo.
+ */
 export async function isBatchTranscriptionMode(): Promise<boolean> {
   return (await getTranscriptionMode()) === 'batch'
 }

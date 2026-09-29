@@ -14,6 +14,13 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => () => undefined),
 }));
 
+// Estas pruebas cubren la rama STREAMING (guardado local, feedback, recuperación
+// de checkpoints) y llegan a ella por el fallback "sin `recording-stopped`": con
+// la transcripción en vivo deshabilitada ese fallback es lote. Se fijan con el
+// kill-switch apagado — es el comportamiento que vuelve al reactivar el streaming.
+// El switch encendido está cubierto en `useRecordingStop.batch.test.tsx`.
+vi.mock('@/lib/liveTranscriptionSwitch', () => ({ LIVE_TRANSCRIPTION_DISABLED: false }));
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async () => 1),
 }));

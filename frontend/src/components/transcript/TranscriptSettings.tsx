@@ -12,6 +12,7 @@ import { toast } from 'sonner';
 import { useUserRole } from '@/hooks/useUserRole';
 import { CanaryAPI } from '@/lib/canary';
 import { SttCorrectionsSettings } from '@/components/settings/SttCorrectionsSettings';
+import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch';
 import type { TranscriptModelProps } from '@/types/transcript';
 
 export type { TranscriptModelProps };
@@ -200,6 +201,18 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                     <h3 className="text-lg font-semibold text-foreground">Transcript Settings</h3>
                 </div> */}
                 <div className="space-y-4 pb-6">
+                    {/* Rust manda TODA grabación al lote con Parakeet local sin mirar
+                        el motor elegido aquí (`LIVE_TRANSCRIPTION_KILL_SWITCH`). */}
+                    {LIVE_TRANSCRIPTION_DISABLED && (
+                        <div
+                            className="p-3 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 text-xs text-amber-800 dark:text-amber-300"
+                            data-testid="live-transcription-disabled-notice"
+                        >
+                            La transcripción en vivo está deshabilitada por ahora: toda grabación
+                            se transcribe al terminar con Parakeet local. El motor que elijas aquí
+                            no se usa mientras tanto.
+                        </div>
+                    )}
                     <div>
                         <Label className="block text-sm font-medium text-foreground mb-1">
                             Modelo de Transcripción

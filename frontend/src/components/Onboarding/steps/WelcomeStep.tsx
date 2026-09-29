@@ -60,7 +60,7 @@ export function WelcomeStep() {
     },
     {
       icon: Mic,
-      title: 'Transcripción en tiempo real con IA',
+      title: 'Transcripción con IA al terminar cada grabación',
     },
     {
       icon: Sparkles,

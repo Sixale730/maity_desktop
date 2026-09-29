@@ -98,6 +98,10 @@ Con el LLM del coach apagado en gama baja (ver `docs/COACH_LLM_ARCHITECTURE.md`)
 
 **Efecto secundario aceptado:** `reconcile_status` (Rust) auto-repara un onboarding atorado sólo si `summary == "downloaded" && parakeet == "downloaded"`. Sin Gemma esa red de seguridad no se arma en equipos Low. No afecta el flujo normal — la completitud la fija `complete_onboarding()`, que no toca `model_status` — y la función sigue siendo **monótona**, así que no puede reproducir el bucle de onboarding de jul-2026.
 
+## Con la transcripción en vivo deshabilitada, Gemma no se descarga para NADIE (2026-09-29)
+
+El kill-switch `LIVE_TRANSCRIPTION_KILL_SWITCH` (Rust) / `LIVE_TRANSCRIPTION_DISABLED` (`lib/liveTranscriptionSwitch.ts`) manda toda grabación al lote, donde el coach es por audio y no hay consumidor del LLM. `lib/transcriptionMode.ts` devuelve `batch` sin IPC ⇒ `summaryModelNeeded()` es `false` en todo tier ⇒ `summaryModelRequired=false`, `summaryModelReady=true`, el kickoff omite Gemma y el `WelcomeStep` anuncia solo "voz" (~600 MB). Mismo efecto secundario que en tier Low sobre `reconcile_status`, ahora en todos los equipos. **Parakeet sigue siendo obligatorio** (es el motor del lote): `ModelDownloadGate` no cambia, y `useRecordingStart.checkTranscriptionReady` valida SOLO Parakeet en disco, sin mirar el provider de Ajustes. Un Gemma ya descargado se queda en disco (no se borra).
+
 `ensure_low_tier_tips_model` (`coach/setup.rs`) fue **eliminada** en el mismo cambio: bajaba el 1B en background y, con ironía, sólo corría en tier Low. La descarga manual desde Ajustes → Pipeline sigue disponible.
 
 ## El estado del onboarding es MONÓTONO y leerlo NO escribe (arreglado jul-2026 — no revertir)

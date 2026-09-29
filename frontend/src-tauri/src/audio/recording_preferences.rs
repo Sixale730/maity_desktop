@@ -43,26 +43,60 @@ pub struct RecordingPreferences {
     /// Modo de transcripción (migración a lote, F3): `"streaming"` = en vivo
     /// durante la grabación (pipeline histórico); `"batch"` = solo checkpoints
     /// durante la grabación y transcripción por lote al cerrar el segmento
-    /// (planner de `transcription/batch/`). El default cambia a `"batch"` en
-    /// F6; el toggle de UI (solo admins) llega en F4. Aditivo con
-    /// `#[serde(default)]` como todo campo nuevo de este struct.
+    /// (planner de `transcription/batch/`). Default `"batch"` desde F6; el
+    /// toggle de UI (solo admins) llegó en F4 y hoy está oculto por
+    /// `LIVE_TRANSCRIPTION_KILL_SWITCH`. Aditivo con `#[serde(default)]` como
+    /// todo campo nuevo de este struct.
     #[serde(default = "default_transcription_mode")]
     pub transcription_mode: String,
 }
 
+/// Kill-switch de la transcripción EN VIVO (2026-09-29, decisión de producto;
+/// patrón de `meeting_detector::DETECTOR_KILL_SWITCH`).
+///
+/// Con `true`, TODA grabación (botón, tray, jornada, rotación) va por lote
+/// para TODOS los usuarios, admins incluidos, sin importar lo que diga
+/// `transcription_mode` en el JSON persistido — cambiar sólo el default no
+/// basta: `set_recording_preferences` reescribe el objeto entero en cada
+/// guardado, así que casi todos los usuarios ya tienen `"streaming"` escrito.
+/// También ignora `auto_save=false`: el lote transcribe desde los checkpoints,
+/// así que el audio se guarda siempre (`initialize_recording` lo fuerza) y la
+/// retención (`audio_retention`) lo libera como a cualquier otro. La preferencia
+/// guardada NO se reescribe: al apagar el switch cada usuario recupera la suya.
+///
+/// El pipeline streaming se conserva intacto detrás de este const. Reactivarlo
+/// = `false` aquí Y en `LIVE_TRANSCRIPTION_DISABLED` de
+/// `frontend/src/lib/transcriptionMode.ts` (el guard
+/// `transcriptionMode.fitness.test.ts` exige que coincidan).
+pub const LIVE_TRANSCRIPTION_KILL_SWITCH: bool = true;
+
 fn default_transcription_mode() -> String {
-    if pilot_batch_build() { "batch" } else { "streaming" }.to_string()
+    "batch".to_string()
 }
 
-/// Build PILOTO (sep-2026, F4/F5 de la migración a lote): compilado con
-/// `MAITY_PILOT_BATCH=1` el default de `transcription_mode` es `"batch"` para que un
-/// tester grabe en lote desde el primer arranque, con cualquier cuenta y sin tocar
-/// Ajustes. Un build sin la variable (Store, GitHub, dev) conserva `"streaming"` hasta
-/// el flip de F6. Sólo afecta al DEFAULT: una preferencia ya persistida manda igual.
-/// `build.rs` declara `rerun-if-env-changed` para que cargo no reuse un binario con el
-/// otro default. Se loguea en el arranque (`lib.rs`) para que los logs digan qué build es.
-pub fn pilot_batch_build() -> bool {
-    matches!(option_env!("MAITY_PILOT_BATCH"), Some("1"))
+/// Política pura del modo efectivo, parametrizada por el kill-switch para que
+/// los tests cubran ambos valores. Sin el switch: lote sólo si la preferencia
+/// dice `batch` Y hay `auto_save` (sin checkpoints no hay qué transcribir
+/// después); cualquier otro valor cae a streaming.
+fn resolve_effective_mode(live_disabled: bool, mode: &str, auto_save: bool) -> TranscriptionMode {
+    TranscriptionMode::from_flag(live_disabled || (auto_save && mode == "batch"))
+}
+
+/// ¿La grabación que arranca va por lote? Política pura de
+/// `recording_helpers::initialize_recording` (el embudo de todos los
+/// arranques). `prefs` es `None` si no se pudieron leer: con el switch sigue
+/// siendo lote (no existe otro modo); sin él cae a streaming, el histórico.
+fn session_is_batch_with(
+    live_disabled: bool,
+    prefs: Option<&RecordingPreferences>,
+    auto_save: bool,
+) -> bool {
+    live_disabled || (auto_save && prefs.is_some_and(|p| p.transcription_mode == "batch"))
+}
+
+/// Ver `session_is_batch_with`; usa el kill-switch vigente.
+pub fn session_is_batch(prefs: Option<&RecordingPreferences>, auto_save: bool) -> bool {
+    session_is_batch_with(LIVE_TRANSCRIPTION_KILL_SWITCH, prefs, auto_save)
 }
 
 /// Modo de transcripción EFECTIVO de una grabación (F5 de la migración a lote).
@@ -81,7 +115,7 @@ pub enum TranscriptionMode {
 
 impl TranscriptionMode {
     /// Desde el booleano `batch_mode` que calcula `initialize_recording`
-    /// (`auto_save && prefs.is_batch_mode()`).
+    /// (`session_is_batch`).
     pub fn from_flag(batch: bool) -> Self {
         if batch {
             Self::Batch
@@ -99,19 +133,26 @@ impl TranscriptionMode {
 }
 
 impl RecordingPreferences {
-    /// Único punto de decisión "¿esta grabación va por lote?". Cualquier valor
-    /// desconocido cae a streaming (el pipeline probado).
+    /// ¿La preferencia pide lote? Con `LIVE_TRANSCRIPTION_KILL_SWITCH` siempre
+    /// `true`; sin él, cualquier valor distinto de `"batch"` cae a streaming.
     pub fn is_batch_mode(&self) -> bool {
-        self.transcription_mode == "batch"
+        LIVE_TRANSCRIPTION_KILL_SWITCH || self.transcription_mode == "batch"
     }
 
     /// Modo EFECTIVO con el que arrancaría una grabación ahora mismo: espejo
-    /// exacto de la regla de `recording_helpers::initialize_recording` — sin
-    /// `auto_save` no hay checkpoints, así que no hay audio que transcribir
-    /// por lote y la combinación cae a streaming. Lo consume el warmup del
-    /// sidecar en `lib.rs` para no calentar Gemma cuando el coach irá por audio.
+    /// exacto de la regla de `recording_helpers::initialize_recording`
+    /// (`session_is_batch`). Con el kill-switch es siempre `Batch`; sin él,
+    /// sin `auto_save` no hay checkpoints y la combinación cae a streaming.
+    /// Lo consumen el warmup del sidecar (`lib.rs`), la precarga del STT
+    /// (`engine::warm_skipped_by_batch`) y el fallback del scheduler.
     pub fn effective_mode(&self) -> TranscriptionMode {
-        TranscriptionMode::from_flag(self.auto_save && self.is_batch_mode())
+        self.effective_mode_with(LIVE_TRANSCRIPTION_KILL_SWITCH)
+    }
+
+    /// `effective_mode` con el kill-switch como parámetro: lo usan las
+    /// políticas puras de otros módulos para tabular ambos valores en tests.
+    pub(crate) fn effective_mode_with(&self, live_disabled: bool) -> TranscriptionMode {
+        resolve_effective_mode(live_disabled, &self.transcription_mode, self.auto_save)
     }
 }
 
@@ -504,3 +545,72 @@ pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefs(mode: &str, auto_save: bool) -> RecordingPreferences {
+        RecordingPreferences {
+            transcription_mode: mode.to_string(),
+            auto_save,
+            ..RecordingPreferences::default()
+        }
+    }
+
+    /// Tabla switch × modo × auto_save de la política pura del modo efectivo.
+    #[test]
+    fn modo_efectivo_por_switch_modo_y_auto_save() {
+        use TranscriptionMode::{Batch, Streaming};
+        let cases: [(&str, bool, &str, bool, TranscriptionMode); 8] = [
+            ("switch: streaming persistido → lote", true, "streaming", true, Batch),
+            ("switch: lote sin auto_save → lote (se fuerza el guardado)", true, "batch", false, Batch),
+            ("switch: modo desconocido → lote", true, "lo-que-sea", false, Batch),
+            ("switch: lote → lote", true, "batch", true, Batch),
+            ("sin switch: lote con auto_save → lote", false, "batch", true, Batch),
+            ("sin switch: lote sin auto_save cae a streaming", false, "batch", false, Streaming),
+            ("sin switch: streaming → streaming", false, "streaming", true, Streaming),
+            ("sin switch: modo desconocido cae a streaming", false, "lo-que-sea", true, Streaming),
+        ];
+        for (name, live_disabled, mode, auto_save, expected) in cases {
+            assert_eq!(resolve_effective_mode(live_disabled, mode, auto_save), expected, "{}", name);
+        }
+    }
+
+    /// El embudo de arranque: con el switch es lote aunque las prefs no se
+    /// puedan leer o digan streaming; sin él, el comportamiento histórico.
+    #[test]
+    fn sesion_en_lote_por_switch_y_prefs() {
+        let streaming = prefs("streaming", true);
+        let batch = prefs("batch", true);
+        assert!(session_is_batch_with(true, None, true), "prefs ilegibles con switch → lote");
+        assert!(session_is_batch_with(true, Some(&streaming), false), "streaming + sin auto_save con switch → lote");
+        assert!(!session_is_batch_with(false, None, true), "prefs ilegibles sin switch → streaming");
+        assert!(!session_is_batch_with(false, Some(&batch), false), "lote sin auto_save sin switch → streaming");
+        assert!(session_is_batch_with(false, Some(&batch), true));
+        assert!(!session_is_batch_with(false, Some(&streaming), true));
+    }
+
+    /// Las funciones públicas usan el switch vigente: mientras esté activo,
+    /// ninguna combinación persistida puede volver a streaming.
+    #[test]
+    fn api_publica_respeta_el_switch_vigente() {
+        let p = prefs("streaming", false);
+        assert_eq!(p.is_batch_mode(), LIVE_TRANSCRIPTION_KILL_SWITCH);
+        assert_eq!(p.effective_mode() == TranscriptionMode::Batch, LIVE_TRANSCRIPTION_KILL_SWITCH);
+        assert_eq!(session_is_batch(None, false), LIVE_TRANSCRIPTION_KILL_SWITCH);
+    }
+
+    /// El default del campo es lote (flip de F6): un JSON sin el campo lo toma.
+    #[test]
+    fn default_de_transcription_mode_es_lote() {
+        assert_eq!(RecordingPreferences::default().transcription_mode, "batch");
+        let p: RecordingPreferences = serde_json::from_value(serde_json::json!({
+            "save_folder": "/tmp",
+            "auto_save": true,
+            "file_format": "mp4",
+        }))
+        .expect("prefs mínimas");
+        assert_eq!(p.transcription_mode, "batch");
+    }
+}

@@ -4,6 +4,10 @@
  * Y `auto_save` activo. Single-flight, cachea sólo el éxito y falla cerrado a
  * `'streaming'` (el camino que descarga Gemma: equivocarse hacia ahí cuesta
  * una descarga de más; hacia el lote, un coach sin modelo).
+ *
+ * Todo este archivo corre con el kill-switch de la transcripción en vivo
+ * APAGADO (mock): es el comportamiento que vuelve al reactivar el streaming.
+ * Con el switch encendido: `transcriptionMode.switch.test.ts`.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -12,6 +16,8 @@ const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
+
+vi.mock('@/lib/liveTranscriptionSwitch', () => ({ LIVE_TRANSCRIPTION_DISABLED: false }));
 
 import {
   getTranscriptionMode,

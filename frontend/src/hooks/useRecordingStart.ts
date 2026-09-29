@@ -23,6 +23,7 @@ import type { DeepgramErrorType } from '@/lib/deepgram';
 import { logger } from '@/lib/logger';
 import { TauriEvent } from '@/lib/tauri-events';
 import { DEFAULT_TRANSCRIPTION_PROVIDER } from '@/lib/transcription-providers';
+import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch';
 
 
 interface UseRecordingStartReturn {
@@ -88,11 +89,17 @@ export function useRecordingStart(
 
   // Check if transcription is ready based on selected provider
   const checkTranscriptionReady = useCallback(async (): Promise<TranscriptionReadyResult> => {
-    // Config sin cargar NO es "usa el default": es "todavía no sé cuál motor
-    // validar". Adoptar un default aquí hacía que la app validara un proveedor
-    // distinto del que iba a transcribir y autorizara grabaciones que nunca
-    // producirían texto. Fail-closed: sin config, no se graba.
-    if (!transcriptModelConfig?.provider) {
+    // Con la transcripción en vivo deshabilitada TODA grabación la transcribe
+    // el lote con Parakeet local (Rust lo fuerza, sin mirar el provider
+    // configurado): lo único que hay que validar es que su modelo esté en
+    // disco. Validar el provider de Ajustes aquí le pediría el proxy de
+    // Deepgram a un admin, o lo bloquearía con Canary, para un motor que no se usa.
+    //
+    // Sin el switch: config sin cargar NO es "usa el default", es "todavía no
+    // sé cuál motor validar". Adoptar un default aquí hacía que la app validara
+    // un proveedor distinto del que iba a transcribir y autorizara grabaciones
+    // que nunca producirían texto. Fail-closed: sin config, no se graba.
+    if (!LIVE_TRANSCRIPTION_DISABLED && !transcriptModelConfig?.provider) {
       logger.debug('[recording] transcriptModelConfig aún no cargó — no se autoriza grabar');
       return {
         ready: false,
@@ -101,7 +108,7 @@ export function useRecordingStart(
       };
     }
 
-    const provider = transcriptModelConfig.provider;
+    const provider = LIVE_TRANSCRIPTION_DISABLED ? 'parakeet' : transcriptModelConfig!.provider;
     logger.debug(`Checking transcription readiness for provider: ${provider}`);
 
     try {
@@ -366,7 +373,9 @@ export function useRecordingStart(
     isStartingRef.current = true;
 
     try {
-      const provider = transcriptModelConfig?.provider || DEFAULT_TRANSCRIPTION_PROVIDER;
+      const provider = LIVE_TRANSCRIPTION_DISABLED
+        ? 'parakeet'
+        : transcriptModelConfig?.provider || DEFAULT_TRANSCRIPTION_PROVIDER;
       logger.debug(`handleRecordingStart called - checking ${provider} transcription status`);
 
       const transcriptionStatus = await checkTranscriptionReady();
@@ -537,7 +546,9 @@ export function useRecordingStart(
       }
       isStartingRef.current = true;
 
-      const provider = transcriptModelConfig?.provider || DEFAULT_TRANSCRIPTION_PROVIDER;
+      const provider = LIVE_TRANSCRIPTION_DISABLED
+        ? 'parakeet'
+        : transcriptModelConfig?.provider || DEFAULT_TRANSCRIPTION_PROVIDER;
       logger.debug(`Direct start from sidebar - checking ${provider} transcription status`);
       setIsAutoStarting(true);
 

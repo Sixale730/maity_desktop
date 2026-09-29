@@ -444,10 +444,16 @@ pub async fn initialize_recording<R: Runtime>(
         return Err("Completa tu registro en Maity para poder grabar".to_string());
     }
     // Preferencias UNA vez: gain + modo de transcripción (F3 de la migración a
-    // lote). Sin auto_save no hay checkpoints → no hay audio que transcribir
-    // por lote: esa combinación cae a streaming (el pipeline probado).
+    // lote). Con `LIVE_TRANSCRIPTION_KILL_SWITCH` (2026-09-29) toda grabación va
+    // por lote, lea lo que lea de las prefs; sin él, lote sin auto_save cae a
+    // streaming (sin checkpoints no hay audio que transcribir después).
     let prefs = super::recording_preferences::load_recording_preferences(app).await.ok();
-    let batch_mode = auto_save && prefs.as_ref().map(|p| p.is_batch_mode()).unwrap_or(false);
+    let batch_mode = super::recording_preferences::session_is_batch(prefs.as_ref(), auto_save);
+    // El lote transcribe desde los checkpoints: en lote el audio se guarda
+    // SIEMPRE, aunque la preferencia diga `auto_save=false` (con el kill-switch
+    // el switch de Ajustes está oculto). Tiene que quedar antes de
+    // `manager.start_recording`, que decide con esto si crea `.checkpoints/`.
+    let auto_save = auto_save || batch_mode;
     // La señal `uses_stt` se SELLA aquí para AMBOS modos y describe a esta sesión
     // hasta que arranque la siguiente; el stop NO la "restaura" (hacerlo con la
     // fase aún en `Stopping` hacía que `planner::gate()` viera `streaming_active`

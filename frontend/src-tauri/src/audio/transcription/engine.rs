@@ -113,16 +113,32 @@ pub enum WarmOutcome {
     SkippedBatch,
 }
 
-/// ¿La precarga se omite por modo LOTE? Decisión pura para la tabla de tests.
-/// Usa `effective_mode()` y no `is_batch_mode()` a secas: sin `auto_save` no
-/// hay checkpoints, la grabación cae a streaming y SÍ necesita el motor (misma
-/// regla que `initialize_recording` y que el warmup del sidecar en `lib.rs`).
-/// `None` (prefs ilegibles) → no se omite: fail-open, como el sidecar.
+/// ¿La precarga se omite por modo LOTE? Ver `warm_skipped_by_batch_with`;
+/// usa el kill-switch vigente de la transcripción en vivo.
 pub(crate) fn warm_skipped_by_batch(
     prefs: Option<&crate::audio::recording_preferences::RecordingPreferences>,
 ) -> bool {
+    warm_skipped_by_batch_with(
+        crate::audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH,
+        prefs,
+    )
+}
+
+/// Decisión pura para la tabla de tests, parametrizada por el kill-switch.
+/// Con el switch (en vivo deshabilitada) se omite SIEMPRE, prefs ilegibles
+/// incluidas: ninguna grabación consume el motor y el lote carga el suyo
+/// (`ensure_stt_warm_parakeet`). Sin él usa `effective_mode()` y no
+/// `is_batch_mode()` a secas: sin `auto_save` no hay checkpoints, la grabación
+/// cae a streaming y SÍ necesita el motor (misma regla que
+/// `initialize_recording` y que el warmup del sidecar en `lib.rs`); `None`
+/// (prefs ilegibles) → no se omite: fail-open, como el sidecar.
+fn warm_skipped_by_batch_with(
+    live_disabled: bool,
+    prefs: Option<&crate::audio::recording_preferences::RecordingPreferences>,
+) -> bool {
     use crate::audio::recording_preferences::TranscriptionMode;
-    prefs.is_some_and(|p| matches!(p.effective_mode(), TranscriptionMode::Batch))
+    live_disabled
+        || prefs.is_some_and(|p| matches!(p.effective_mode_with(live_disabled), TranscriptionMode::Batch))
 }
 
 /// Resultado de `unload_stt`.
@@ -834,22 +850,33 @@ mod stt_lifecycle_tests {
     }
 
     /// La precarga al login/registro/descarga/prewarm se omite SOLO cuando la
-    /// grabación efectiva irá por lote. Sin `auto_save` no hay checkpoints y
-    /// el modo cae a streaming, que sí consume el motor; prefs ilegibles no
-    /// bloquean (fail-open).
+    /// grabación efectiva irá por lote. Con el kill-switch de la transcripción
+    /// en vivo eso es SIEMPRE (prefs ilegibles incluidas). Sin él: sin
+    /// `auto_save` no hay checkpoints y el modo cae a streaming, que sí consume
+    /// el motor; prefs ilegibles no bloquean (fail-open).
     #[test]
     fn precarga_omitida_solo_en_lote_efectivo() {
-        let cases: [(&str, Option<(&str, bool)>, bool); 5] = [
-            ("lote con auto_save → omitida", Some(("batch", true)), true),
-            ("lote sin auto_save cae a streaming → carga", Some(("batch", false)), false),
-            ("streaming → carga", Some(("streaming", true)), false),
-            ("modo desconocido cae a streaming → carga", Some(("lo-que-sea", true)), false),
-            ("prefs ilegibles → carga (fail-open)", None, false),
+        let cases: [(&str, bool, Option<(&str, bool)>, bool); 10] = [
+            ("switch: lote con auto_save → omitida", true, Some(("batch", true)), true),
+            ("switch: lote sin auto_save → omitida", true, Some(("batch", false)), true),
+            ("switch: streaming persistido → omitida", true, Some(("streaming", true)), true),
+            ("switch: modo desconocido → omitida", true, Some(("lo-que-sea", true)), true),
+            ("switch: prefs ilegibles → omitida", true, None, true),
+            ("sin switch: lote con auto_save → omitida", false, Some(("batch", true)), true),
+            ("sin switch: lote sin auto_save cae a streaming → carga", false, Some(("batch", false)), false),
+            ("sin switch: streaming → carga", false, Some(("streaming", true)), false),
+            ("sin switch: modo desconocido cae a streaming → carga", false, Some(("lo-que-sea", true)), false),
+            ("sin switch: prefs ilegibles → carga (fail-open)", false, None, false),
         ];
-        for (name, input, expected) in cases {
+        for (name, live_disabled, input, expected) in cases {
             let p = input.map(|(mode, auto_save)| prefs(mode, auto_save));
-            assert_eq!(warm_skipped_by_batch(p.as_ref()), expected, "{}", name);
+            assert_eq!(warm_skipped_by_batch_with(live_disabled, p.as_ref()), expected, "{}", name);
         }
+        // La función pública usa el switch vigente.
+        assert_eq!(
+            warm_skipped_by_batch(None),
+            crate::audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH
+        );
     }
 
     /// El flag es la única memoria del fast path: armarlo, cotejarlo y limpiarlo

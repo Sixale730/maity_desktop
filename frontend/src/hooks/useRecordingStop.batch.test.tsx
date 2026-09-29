@@ -21,11 +21,24 @@
  * sesión ANTERIOR y una key rancia decidía: lote + key ausente → rama B
  * mezclaba checkpoints sobre la carpeta del planner; key `batch` rancia + stop
  * streaming → se saltaba el guardado y marcaba IndexedDB como guardado.
+ *
+ * Kill-switch de la transcripción en vivo (2026-09-29): por defecto estas
+ * pruebas corren con el switch APAGADO (el comportamiento que vuelve al
+ * reactivar el streaming: sin evento fresco o sin campo ⇒ streaming). El
+ * bloque final lo ENCIENDE: ahí Rust graba todo por lote y el fallback es lote.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 
 // --- Mocks ---
+const switchState = vi.hoisted(() => ({ liveDisabled: false }));
+
+vi.mock('@/lib/liveTranscriptionSwitch', () => ({
+  get LIVE_TRANSCRIPTION_DISABLED() {
+    return switchState.liveDisabled;
+  },
+}));
+
 const routerPushMock = vi.fn();
 const saveMeetingMock = vi.fn();
 const markMeetingAsSavedMock = vi.fn();
@@ -237,6 +250,7 @@ describe('useRecordingStop — stop en modo lote', () => {
   let locationHrefHistory: string[] = [];
 
   beforeEach(() => {
+    switchState.liveDisabled = false;
     routerPushMock.mockReset();
     saveMeetingMock.mockReset();
     markMeetingAsSavedMock.mockReset();
@@ -482,5 +496,86 @@ describe('useRecordingStop — stop en modo lote', () => {
     // Arranque de la siguiente sesión: el espejo de la anterior desaparece.
     emitStarted();
     expect(sessionStorage.getItem('last_recording_transcription_mode')).toBeNull();
+  });
+
+  describe('con la transcripción en vivo deshabilitada (kill-switch encendido)', () => {
+    beforeEach(() => {
+      switchState.liveDisabled = true;
+    });
+
+    /** Rama lote sin carpeta ancla: sin evento fresco no hay carpeta confiable. */
+    function expectBatchBranchWithoutAnchor() {
+      expect(saveMeetingMock).not.toHaveBeenCalled();
+      expect(invokedCommands()).not.toContain('has_audio_checkpoints');
+      expect(invokedCommands()).not.toContain('recover_audio_from_checkpoints');
+      expect(invokedCommands()).not.toContain('sync_queue_enqueue');
+      expect(markMeetingAsSavedMock).toHaveBeenCalledTimes(1);
+      expect(routerPushMock).toHaveBeenCalledWith('/conversations');
+      expect(sessionStorage.getItem('batch_pending_navigation')).toBeNull();
+      expect(locationHrefHistory).toHaveLength(0);
+    }
+
+    it('sin evento fresco (vence el tope): lote — no guarda ni recupera checkpoints, aunque haya transcripts', async () => {
+      vi.useFakeTimers();
+      const { result } = renderHook(() => useRecordingStop(vi.fn()));
+      emitStarted();
+      // Una carpeta rancia de otra sesión NO se usa como ancla.
+      sessionStorage.setItem('last_recording_folder_path', FOLDER);
+      transcriptsRef.current = [{ text: 'hola', sequence_id: 1, source_type: 'user' }];
+
+      const stopPromise = result.current.handleRecordingStop(true);
+      await vi.advanceTimersByTimeAsync(RECORDING_STOPPED_WAIT_MS + 1000);
+      await stopPromise;
+
+      expectBatchBranchWithoutAnchor();
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('se asume batch'),
+        expect.objectContaining({ waited_ms: RECORDING_STOPPED_WAIT_MS })
+      );
+    });
+
+    it('instancia que nunca vio la sesión: lote de inmediato, sin esperar el tope', async () => {
+      vi.useFakeTimers();
+      const { result } = renderHook(() => useRecordingStop(vi.fn()));
+
+      const stopPromise = result.current.handleRecordingStop(true);
+      await vi.advanceTimersByTimeAsync(10);
+      await stopPromise;
+
+      expectBatchBranchWithoutAnchor();
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('se asume batch'),
+        expect.objectContaining({ waited_ms: 0 })
+      );
+    });
+
+    it('payload sin `transcription_mode`: lote, con la carpeta del evento como ancla', async () => {
+      const { result } = renderHook(() => useRecordingStop(vi.fn()));
+      runSession(undefined, FOLDER);
+
+      await act(async () => {
+        await result.current.handleRecordingStop(true);
+      });
+
+      expectBatchBranch(FOLDER);
+    });
+
+    it('un `streaming` explícito de Rust se sigue respetando', async () => {
+      const { result } = renderHook(() => useRecordingStop(vi.fn()));
+      runSession('streaming');
+      transcriptsRef.current = [{ text: 'hola', sequence_id: 1, source_type: 'user' }];
+
+      await act(async () => {
+        await result.current.handleRecordingStop(true);
+      });
+
+      expectStreamingBranchSaved();
+    });
+
+    it('el espejo del modo dice `batch` cuando el payload no trae el campo', () => {
+      renderHook(() => useRecordingStop(vi.fn()));
+      emitStopped({ folder_path: FOLDER });
+      expect(sessionStorage.getItem('last_recording_transcription_mode')).toBe('batch');
+    });
   });
 });

@@ -390,7 +390,7 @@ export function NativeRegistrationForm({
               <strong className="text-foreground">Cómo procesamos tus datos:</strong> Procesamos tus datos con base en: consentimiento explícito al crear tu cuenta, ejecución del contrato de servicio e interés legítimo para mejorar la plataforma. Tus datos se utilizan exclusivamente para generar feedback personalizado, medir tu progreso, personalizar tu experiencia de aprendizaje y mejorar nuestros algoritmos de IA de forma anonimizada.
             </p>
             <p>
-              <strong className="text-foreground">Datos de voz y audio:</strong> Las grabaciones de voz se procesan en tiempo real para generar feedback. Las transcripciones se almacenan asociadas a tu cuenta. Las grabaciones de audio originales se eliminan automáticamente después del procesamiento (máximo 72 horas). Nunca compartimos grabaciones de voz con terceros.
+              <strong className="text-foreground">Datos de voz y audio:</strong> Las grabaciones de voz se procesan para generar feedback. Las transcripciones se almacenan asociadas a tu cuenta. Las grabaciones de audio originales se eliminan automáticamente después del procesamiento (máximo 72 horas). Nunca compartimos grabaciones de voz con terceros.
             </p>
             <p>
               <strong className="text-foreground">Transferencias internacionales:</strong> Tus datos pueden ser procesados en servidores ubicados en Estados Unidos (AWS/Supabase) y otros países. Todas las transferencias cumplen con los estándares de protección adecuados.

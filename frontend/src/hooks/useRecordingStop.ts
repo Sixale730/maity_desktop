@@ -17,6 +17,7 @@ import { logger } from '@/lib/logger';
 import { logPoll } from '@/lib/diagnostics';
 import { ANALYSIS_FEATURE } from '@/hooks/usePlanStatus';
 import { beginPostStop, endPostStop } from '@/lib/postStopState';
+import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch';
 import type { Transcript } from '@/types';
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
@@ -113,10 +114,21 @@ function createDeferred<T>(): Deferred<T> {
 }
 
 /**
+ * Modo que se asume cuando no se sabe cómo grabó la sesión: el payload no trae
+ * `transcription_mode` o no llegó un `recording-stopped` fresco. Con la
+ * transcripción en vivo deshabilitada Rust graba TODO por lote, así que el
+ * streaming (que guarda desde el webview y recupera checkpoints) sería el
+ * camino equivocado; sin el switch, streaming es el camino histórico que guarda.
+ */
+function fallbackStopMode(): RecordingStoppedData['transcriptionMode'] {
+  return LIVE_TRANSCRIPTION_DISABLED ? 'batch' : 'streaming';
+}
+
+/**
  * Tope de espera por el `recording-stopped` de la sesión en curso. Si vence, el
- * stop se trata como streaming (el camino histórico, que guarda) y deja un warn.
- * 3 s cubre de sobra el hueco entre el `invoke('stop_recording')` resuelto y la
- * entrega del evento por el otro canal IPC.
+ * stop se trata con `fallbackStopMode()` y deja un warn. 3 s cubre de sobra el
+ * hueco entre el `invoke('stop_recording')` resuelto y la entrega del evento
+ * por el otro canal IPC.
  */
 export const RECORDING_STOPPED_WAIT_MS = 3000;
 
@@ -233,9 +245,11 @@ export function useRecordingStop(
         }>(TauriEvent.RECORDING_STOPPED, (event) => {
           const { folder_path, meeting_name, duration_seconds, started_at, transcription_mode } = event.payload;
 
-          // Sin campo (Rust viejo) ⇒ streaming, el camino probado.
+          // Un valor explícito de Rust manda; sin campo ⇒ `fallbackStopMode()`.
           const transcriptionMode: RecordingStoppedData['transcriptionMode'] =
-            transcription_mode === 'batch' ? 'batch' : 'streaming';
+            transcription_mode === 'batch' || transcription_mode === 'streaming'
+              ? transcription_mode
+              : fallbackStopMode();
 
           // Espejo INFORMATIVO (DevTools/diagnóstico) del modo de la sesión que
           // acaba de parar. La decisión lote/streaming NO lo lee: va por el
@@ -312,7 +326,7 @@ export function useRecordingStop(
     try {
       // Esperar (con tope) el `recording-stopped` de ESTA sesión. Sin deferred
       // (esta instancia jamás vio la sesión: ni STARTED ni `isRecording`) no se
-      // espera nada — comportamiento histórico: streaming.
+      // espera nada y se usa `fallbackStopMode()`.
       const deferred = recordingStoppedDataRef.current;
       const stoppedData = deferred
         ? await raceWithTimeout(deferred.promise, RECORDING_STOPPED_WAIT_MS)
@@ -324,11 +338,12 @@ export function useRecordingStop(
         recordingStoppedDataRef.current = null;
       }
       if (!stoppedData) {
-        logger.warn('[RecordingStop] Sin `recording-stopped` fresco de esta sesión: se asume streaming', {
+        logger.warn(`[RecordingStop] Sin \`recording-stopped\` fresco de esta sesión: se asume ${fallbackStopMode()}`, {
           waited_ms: deferred ? RECORDING_STOPPED_WAIT_MS : 0,
           is_call_api: isCallApi,
         });
       }
+      const stopMode = stoppedData?.transcriptionMode ?? fallbackStopMode();
 
       // Leer wall-clock duration de sessionStorage (poblada por el listener de
       // 'recording-stopped'). Rust la captura en recording_lifecycle.rs ANTES
@@ -367,8 +382,10 @@ export function useRecordingStop(
       //
       // Se ramifica por el VALOR del evento de esta sesión, no por sessionStorage
       // (una key rancia de otra sesión fue el bug: ver `recordingStoppedDataRef`).
-      if (stoppedData?.transcriptionMode === 'batch') {
-        const batchFolderPath = stoppedData.folderPath;
+      if (stopMode === 'batch') {
+        // Sin evento fresco no hay carpeta confiable (la key de sessionStorage
+        // puede ser de otra sesión): sin ancla, el `ready` avisa por toast.
+        const batchFolderPath = stoppedData?.folderPath ?? null;
         logger.debug('[RecordingStop] Stop en modo LOTE: el planner transcribe al cerrar', {
           folder_path: batchFolderPath,
           is_call_api: isCallApi,

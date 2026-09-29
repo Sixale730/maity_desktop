@@ -1563,7 +1563,7 @@ async fn rotate_scheduled<R: Runtime>(
 /// Política pura: ¿el segmento que se va a cerrar grabó en LOTE?
 ///
 /// El modo SELLADO de la sesión (`RecordingState::transcription_mode`, fijado en
-/// `initialize_recording` como `auto_save && prefs.is_batch_mode()`) gana SIEMPRE
+/// `initialize_recording` con `recording_preferences::session_is_batch`) gana SIEMPRE
 /// sobre la preferencia: la preferencia viva puede decir `batch` con `auto_save=false`
 /// (el segmento grabó en streaming) o haber cambiado a mitad de jornada (aplica a la
 /// siguiente grabación, no a la que está abierta). Decidir "no finalizar porque es lote"
@@ -1588,7 +1588,11 @@ async fn closing_segment_is_batch<R: Runtime>(app: &AppHandle<R>) -> bool {
             crate::audio::recording_preferences::load_recording_preferences(app)
                 .await
                 .map(|p| p.effective_mode())
-                .unwrap_or(TranscriptionMode::Streaming)
+                .unwrap_or(if crate::audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH {
+                    TranscriptionMode::Batch
+                } else {
+                    TranscriptionMode::Streaming
+                })
         }
     };
     segment_is_batch(sealed, prefs_effective)
@@ -2350,14 +2354,21 @@ mod segment_mode_tests {
 
     #[test]
     fn la_preferencia_efectiva_incluye_auto_save() {
-        // El fallback usa `effective_mode()`, nunca `is_batch_mode()` a secas.
+        // El fallback usa el modo EFECTIVO, nunca `is_batch_mode()` a secas. Sin el
+        // kill-switch de la transcripción en vivo, lote sin auto_save grabó en streaming.
         let mut prefs = crate::audio::recording_preferences::RecordingPreferences::default();
         prefs.transcription_mode = "batch".to_string();
         prefs.auto_save = false;
-        assert!(prefs.is_batch_mode(), "la preferencia cruda dice lote…");
-        assert!(!segment_is_batch(None, prefs.effective_mode()), "…pero sin auto_save el segmento grabó en streaming");
+        assert!(!segment_is_batch(None, prefs.effective_mode_with(false)), "sin switch: sin auto_save el segmento grabó en streaming");
+        assert!(segment_is_batch(None, prefs.effective_mode_with(true)), "con switch: todo segmento es lote (auto_save forzado)");
         prefs.auto_save = true;
-        assert!(segment_is_batch(None, prefs.effective_mode()));
+        assert!(segment_is_batch(None, prefs.effective_mode_with(false)));
+        // Con el switch vigente, ni siquiera `streaming` persistido vuelve a streaming.
+        prefs.transcription_mode = "streaming".to_string();
+        assert_eq!(
+            segment_is_batch(None, prefs.effective_mode()),
+            crate::audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH
+        );
     }
 }
 

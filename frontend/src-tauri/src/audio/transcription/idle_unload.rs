@@ -213,7 +213,8 @@ async fn tick_once<R: Runtime>(
     let batch_mode = crate::audio::recording_preferences::load_recording_preferences(app)
         .await
         .map(|p| p.is_batch_mode())
-        .unwrap_or(false);
+        // Con la transcripción en vivo deshabilitada no existe otro modo.
+        .unwrap_or(crate::audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH);
     if should_prewarm(next_window_in, next_start, *prewarm_attempted_for, has_session, model_loaded, batch_mode) {
         *prewarm_attempted_for = next_start;
         match ensure_stt_warm(app, "prewarm").await {
