@@ -55,13 +55,13 @@ function MicrosoftIcon({ className }: { className?: string }) {
 }
 
 const inputClass =
-  'w-full h-11 px-3 rounded-lg border border-border bg-card text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500'
+  'w-full h-11 px-3 rounded-lg border border-border bg-card text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary'
 
 const primaryButtonClass =
-  'w-full h-12 bg-violet-600 hover:bg-violet-500 text-white text-sm font-medium rounded-lg disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-colors'
+  'w-full h-11 bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-medium rounded-lg disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-colors'
 
 const linkClass =
-  'text-xs text-violet-600 hover:text-violet-700 dark:text-violet-400 cursor-pointer bg-transparent border-0 p-0'
+  'text-xs text-primary hover:text-primary/80 cursor-pointer bg-transparent border-0 p-0'
 
 const successBannerClass =
   'w-full bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-3 text-sm text-green-700 dark:text-green-300'
@@ -215,15 +215,15 @@ export function LoginScreen() {
   const canSubmitReset = !!email && !submitting
 
   return (
-    <div className="fixed inset-0 bg-background flex items-center justify-center z-50 overflow-y-auto">
-      <div className="w-full max-w-md flex flex-col items-center px-6 py-8 space-y-8">
+    <div className="fixed inset-0 bg-background flex items-center justify-center z-50 overflow-y-auto [scrollbar-width:none]">
+      <div className="w-full max-w-md flex flex-col items-center px-6 py-6 space-y-6">
         {/* Logo / Brand */}
-        <div className="flex flex-col items-center space-y-4">
-          <div className="w-20 h-20 rounded-2xl bg-gradient-to-br from-maity-pink/10 to-maity-blue/10 dark:from-maity-pink/20 dark:to-maity-blue/20 flex items-center justify-center shadow-lg">
-            <img src="icon_128x128.png" alt="Maity" width={56} height={56} className="w-14 h-14" />
+        <div className="flex flex-col items-center space-y-3">
+          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-maity-pink/10 to-maity-blue/10 dark:from-maity-pink/20 dark:to-maity-blue/20 flex items-center justify-center shadow-lg">
+            <img src="icon_128x128.png" alt="Maity" width={44} height={44} className="w-11 h-11" />
           </div>
-          <div className="text-center space-y-2">
-            <h1 className="text-3xl font-semibold text-foreground">
+          <div className="text-center space-y-1">
+            <h1 className="text-2xl font-semibold text-foreground">
               Bienvenido a Maity
             </h1>
             <p className="text-base text-muted-foreground max-w-sm mx-auto">
@@ -234,7 +234,7 @@ export function LoginScreen() {
 
         {/* OAuth Spinner Mode (full-screen-ish) */}
         {isSigningIn ? (
-          <div className="w-full max-w-xs flex flex-col items-center space-y-4">
+          <div className="w-full max-w-xs flex flex-col items-center space-y-3">
             <div className="w-full h-12 flex items-center justify-center gap-3 bg-card border border-border rounded-lg">
               <Loader2 className="w-5 h-5 text-muted-foreground animate-spin" />
               <span className="text-sm font-medium text-muted-foreground">
@@ -253,7 +253,7 @@ export function LoginScreen() {
             </button>
           </div>
         ) : (
-          <div className="w-full max-w-xs space-y-5">
+          <div className="w-full max-w-xs space-y-4">
             {successMessage ? (
               <div className="space-y-4">
                 <div className={successBannerClass}>{successMessage}</div>
@@ -471,13 +471,13 @@ export function LoginScreen() {
                 </div>
 
                 {/* OAuth buttons */}
-                <div className="space-y-3">
+                <div className="space-y-2.5">
                   {/* Google */}
                   <button
                     type="button"
                     onClick={handleGoogleSignIn}
                     disabled={isLoading || submitting}
-                    className="w-full h-12 flex items-center justify-center gap-3 bg-card border border-border rounded-lg shadow-sm hover:shadow-md hover:bg-muted transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="w-full h-11 flex items-center justify-center gap-3 bg-card border border-border rounded-lg shadow-sm hover:shadow-md hover:bg-muted transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <GoogleIcon className="w-5 h-5" />
                     <span className="text-sm font-medium text-foreground">
@@ -490,10 +490,10 @@ export function LoginScreen() {
                     type="button"
                     onClick={handleAppleSignIn}
                     disabled={isLoading || submitting}
-                    className="w-full h-12 flex items-center justify-center gap-3 bg-foreground border border-foreground rounded-lg shadow-sm hover:shadow-md hover:bg-foreground/90 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="w-full h-11 flex items-center justify-center gap-3 bg-card border border-border rounded-lg shadow-sm hover:shadow-md hover:bg-muted transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    <AppleIcon className="w-5 h-5 text-background" />
-                    <span className="text-sm font-medium text-background">
+                    <AppleIcon className="w-5 h-5 text-foreground" />
+                    <span className="text-sm font-medium text-foreground">
                       Continuar con Apple
                     </span>
                   </button>
@@ -503,7 +503,7 @@ export function LoginScreen() {
                     type="button"
                     onClick={handleAzureSignIn}
                     disabled={isLoading || submitting}
-                    className="w-full h-12 flex items-center justify-center gap-3 bg-card border border-border rounded-lg shadow-sm hover:shadow-md hover:bg-muted transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="w-full h-11 flex items-center justify-center gap-3 bg-card border border-border rounded-lg shadow-sm hover:shadow-md hover:bg-muted transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <MicrosoftIcon className="w-5 h-5" />
                     <span className="text-sm font-medium text-foreground">
