@@ -10,7 +10,7 @@
 > | F3 — Cablear disparadores (default sigue streaming) | ✅ cerrada | `4c38d37` |
 > | F4 — Frontend | ✅ cerrada | `9119753` |
 > | F5 — Coach por heurísticos de audio | ✅ cerrada | `9119753` |
-> | F6 — Flip del default a lote | ✅ cerrada (variante kill-switch, 2026-09-29) | ver § Fase 6 |
+> | F6 — Flip del default a lote | ✅ cerrada (variante kill-switch, 2026-09-29) | `8082b3f` |
 >
 > Pendientes transversales: medición física F0c (pico de Parakeet en máquina de
 > 5-6 GB → calibra `BATCH_HEADROOM_MB`); WER sobre AAC 64k con
