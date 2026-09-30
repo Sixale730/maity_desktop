@@ -38,8 +38,15 @@ const MIN_VOICED_BLOCKS: usize = 3;
 const MIN_THRESHOLD: f32 = 0.006;
 /// El umbral es `noise_floor * FACTOR`, acotado por MIN_THRESHOLD.
 const THRESHOLD_FACTOR: f32 = 3.0;
-/// Fuga multiplicativa del piso de ruido por bloque: sube ~3.3x en 10 min de
-/// voz continua (se adapta a cambios reales de ruido sin perseguir la voz).
+/// Fuga multiplicativa del piso de ruido por bloque de 100 ms: ~2 %/s, sube
+/// ~3.3x en ~60 s mientras ningún bloque quede por debajo del piso. Así un
+/// ruido estable nuevo (ventilador, aire acondicionado) deja de contar como voz
+/// en ~1 min en vez de mandarle minutos de ruido a Parakeet, que es donde
+/// alucina. Contrapartida CONOCIDA (PLAN_MIGRACION_LOTE § F5, auditoría
+/// 2026-09-29 #1): una señal de nivel constante SIN pausas deja de contar como
+/// voz a los ~40 s; la voz real tiene huecos que bajan el piso (medido sobre
+/// grabaciones reales: 1.0002 solo cambiaba 12 s en ~17 h, todos a nivel de
+/// ruido). Misma ley que `audio/voice_activity.rs` (coach): cambiar las dos juntas.
 const NOISE_FLOOR_LEAK: f32 = 1.002;
 const NOISE_FLOOR_INIT: f32 = 0.01;
 
@@ -364,5 +371,65 @@ mod tests {
         assert_eq!(ra.len(), rb.len());
         assert_eq!(ra[0].start_sample_abs, rb[0].start_sample_abs);
         assert_eq!(ra[0].samples.len(), rb[0].samples.len());
+    }
+
+    /// Tono de amplitud y frecuencia dadas (ruido de sala, ventilador).
+    fn tone(amp: f32, hz: f32, blocks: usize) -> Vec<f32> {
+        (0..blocks * BLOCK_SAMPLES)
+            .map(|i| amp * (2.0 * PI * hz * i as f32 / SAMPLE_RATE as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn fuga_sube_3_3x_en_un_minuto() {
+        // Ata el comentario de NOISE_FLOOR_LEAK a su valor: 600 bloques = 60 s.
+        let factor = NOISE_FLOOR_LEAK.powi(600);
+        assert!((3.0..3.6).contains(&factor), "fuga en 60 s = {factor}");
+    }
+
+    #[test]
+    fn voz_con_pausas_se_conserva_entera() {
+        // 10+ min de voz con micro-pausas de 200 ms a nivel de sala: las pausas
+        // bajan el piso y la voz nunca deja de superar el umbral.
+        let mut gate = EnergyGate::new();
+        let mut total = 0usize;
+        for _ in 0..200 {
+            let v = voice(30);
+            let p = tone(0.003, 440.0, 2);
+            total += v.len() + p.len();
+            gate.push(&v);
+            gate.push(&p);
+        }
+        let mut regions = gate.take_closed();
+        regions.extend(gate.finish());
+        assert_eq!(regions.len(), 1, "las pausas cortas no parten la región");
+        let total_secs = total as f64 / SAMPLE_RATE as f64;
+        assert!(total_voiced_secs(&regions) >= 0.98 * total_secs);
+    }
+
+    #[test]
+    fn tono_constante_sin_pausas_se_suelta_a_los_40s() {
+        // Contrapartida conocida de la fuga (ver NOISE_FLOOR_LEAK): una señal de
+        // nivel constante sin ningún bloque bajo deja de contar como voz cuando
+        // el piso la alcanza. La voz real no es así; este test lo documenta.
+        let mut gate = EnergyGate::new();
+        gate.push(&voice(1200)); // 120 s
+        let mut regions = gate.take_closed();
+        regions.extend(gate.finish());
+        let kept = total_voiced_secs(&regions);
+        assert!((35.0..50.0).contains(&kept), "conservó {kept:.1} s de 120");
+    }
+
+    #[test]
+    fn ruido_estable_nuevo_deja_de_ser_voz_en_un_minuto() {
+        // Sala tranquila y luego un ventilador estable de 5 min: la compuerta
+        // lo deja pasar hasta que el piso lo aprende (~1 min), no los 5 min.
+        let mut gate = EnergyGate::new();
+        gate.push(&tone(0.002, 440.0, 100)); // 10 s de sala
+        gate.push(&tone(0.02, 200.0, 3000)); // 5 min de ruido estable
+        let mut regions = gate.take_closed();
+        regions.extend(gate.finish());
+        let kept = total_voiced_secs(&regions);
+        assert!((30.0..90.0).contains(&kept), "conservó {kept:.1} s de ruido estable");
     }
 }
