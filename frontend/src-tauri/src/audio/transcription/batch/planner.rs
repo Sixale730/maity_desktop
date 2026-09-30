@@ -483,19 +483,19 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
                     SegmentOutcome::Saved(meeting_id) => {
                         let _ = BatchQueueRepository::complete(&pool, job.id, "done").await;
                         emit_status(app, &job.folder_path, Some(&meeting_id), "ready", Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved").await;
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved", None).await;
                     }
                     SegmentOutcome::Discarded => {
                         let _ = BatchQueueRepository::complete(&pool, job.id, "discarded").await;
                         emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded").await;
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded", None).await;
                     }
                     SegmentOutcome::Failed => {
                         let _ = BatchQueueRepository::fail(&pool, job.id, "finalize_failed", MAX_ATTEMPTS).await;
                         failed_this_pass.push(job.id);
                         let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
                         emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed").await;
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed", None).await;
                     }
                 }
             }
@@ -505,7 +505,9 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
                 failed_this_pass.push(job.id);
                 let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
                 emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind));
-                emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "transcribe_failed").await;
+                let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok();
+                let reason = scrub_batch_error(&e, &job.folder_path, home.as_deref());
+                emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "transcribe_failed", Some(&reason)).await;
             }
         }
     }
@@ -602,6 +604,7 @@ async fn emit_batch_job<R: Runtime>(
     attempts: i64,
     metrics: Option<&super::transcriber::BatchMetrics>,
     outcome: &str,
+    error: Option<&str>,
 ) {
     let payload = match metrics {
         Some(m) => serde_json::json!({
@@ -631,10 +634,38 @@ async fn emit_batch_job<R: Runtime>(
         crate::logging::telemetry::catalog::STT_BATCH_JOB,
         payload,
         Some(status),
-        None,
+        error,
         None,
     )
     .await;
+}
+
+/// Tope de caracteres del motivo que sube en la columna `error`.
+const BATCH_ERROR_MAX_CHARS: usize = 300;
+
+/// Pura. Motivo de un fallo del lote apto para la nube: sin la carpeta de la
+/// grabación (su nombre es el de la reunión) ni el home del usuario — los logs
+/// crudos no salen de la máquina (docs/TELEMETRIA.md). Los errores del decoder
+/// y del transcriptor citan `…\audio.mp4` y ffmpeg repite la ruta de entrada;
+/// los de carga del motor, la de los modelos bajo `%APPDATA%`. El texto
+/// completo sigue en `last_error` de la cola local.
+fn scrub_batch_error(error: &str, folder: &str, home: Option<&str>) -> String {
+    let mut out = error.to_string();
+    if !folder.is_empty() {
+        out = out.replace(folder, "<carpeta>");
+        let slashed = folder.replace('\\', "/");
+        if slashed != folder {
+            out = out.replace(&slashed, "<carpeta>");
+        }
+    }
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        out = out.replace(home, "~");
+        let slashed = home.replace('\\', "/");
+        if slashed != home {
+            out = out.replace(&slashed, "~");
+        }
+    }
+    out.chars().take(BATCH_ERROR_MAX_CHARS).collect()
 }
 
 /// `stt.batch_deferred` con latch: la MISMA razón consecutiva no re-emite
@@ -858,5 +889,47 @@ mod tests {
         for (nombre, folder, ckpt, audio, esperado) in casos {
             assert_eq!(recovery_action(folder, ckpt, audio), esperado, "{}", nombre);
         }
+    }
+
+    const FOLDER: &str = r"C:\Users\ana\Music\maity-recordings\Junta con Cliente X_2026-09-10_16-00";
+    const HOME: &str = r"C:\Users\ana";
+
+    #[test]
+    fn motivo_sin_la_carpeta_de_la_reunion() {
+        let e = format!(r"No existe {}\audio.mp4", FOLDER);
+        let s = scrub_batch_error(&e, FOLDER, Some(HOME));
+        assert_eq!(s, r"No existe <carpeta>\audio.mp4");
+        assert!(!s.contains("Cliente X") && !s.contains("ana"));
+    }
+
+    #[test]
+    fn motivo_sin_la_carpeta_con_barras_normales() {
+        // ffmpeg puede repetir la ruta con `/`.
+        let e = format!("ffmpeg decode terminó con exit code: 1: {}/audio.mp4: Invalid data", FOLDER.replace('\\', "/"));
+        let s = scrub_batch_error(&e, FOLDER, Some(HOME));
+        assert_eq!(s, "ffmpeg decode terminó con exit code: 1: <carpeta>/audio.mp4: Invalid data");
+    }
+
+    #[test]
+    fn motivo_sin_el_home_del_usuario() {
+        let e = r"No se pudo cargar Parakeet: C:\Users\ana\AppData\Roaming\com.maity.ai\models\parakeet\encoder.onnx";
+        let s = scrub_batch_error(e, FOLDER, Some(HOME));
+        assert_eq!(s, r"No se pudo cargar Parakeet: ~\AppData\Roaming\com.maity.ai\models\parakeet\encoder.onnx");
+    }
+
+    #[test]
+    fn sin_home_o_texto_ajeno_queda_igual() {
+        let e = "Parakeet engine mutex poisoned: PoisonError";
+        assert_eq!(scrub_batch_error(e, FOLDER, None), e);
+        assert_eq!(scrub_batch_error(e, FOLDER, Some("")), e);
+        assert_eq!(scrub_batch_error(e, "", Some(HOME)), e);
+    }
+
+    #[test]
+    fn motivo_se_trunca_sin_partir_utf8() {
+        let e = "é".repeat(BATCH_ERROR_MAX_CHARS + 50);
+        let s = scrub_batch_error(&e, FOLDER, Some(HOME));
+        assert_eq!(s.chars().count(), BATCH_ERROR_MAX_CHARS);
+        assert!(s.chars().all(|c| c == 'é'));
     }
 }
