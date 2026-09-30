@@ -27,7 +27,6 @@ pub const INCIDENT_DETECTED: &str = "incident-detected";
 
 // ── Auth (OAuth localhost server) ───────────────────────────────────────────
 pub const AUTH_CODE_RECEIVED: &str = "auth-code-received";
-pub const AUTH_TOKENS_RECEIVED: &str = "auth-tokens-received";
 pub const AUTH_SERVER_STOPPED: &str = "auth-server-stopped";
 
 // ── Grabación ───────────────────────────────────────────────────────────────

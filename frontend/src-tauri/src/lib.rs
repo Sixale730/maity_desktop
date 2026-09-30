@@ -721,10 +721,10 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // On Windows/Linux, deep-link URLs arrive as CLI args on a new instance.
             // The single-instance plugin (with deep-link feature) forwards them here.
-            log::info!("Single instance callback: argv={:?}", argv);
+            log::info!("Single instance callback received");
             // Forward deep-link URLs as a Tauri event so the frontend can handle them
             if let Some(url) = argv.iter().find(|arg| arg.starts_with("maity://")) {
-                log::info!("Deep link received via single-instance: {}", url);
+                log::info!("Deep link received via single-instance (URL omitted)");
                 let _ = app.emit(events::DEEP_LINK_RECEIVED, url.clone());
             }
             // Si una segunda instancia se lanzó por autostart (poco común — el usuario
@@ -1887,7 +1887,6 @@ pub fn run() {
             // OAuth localhost server
             auth_server::start_oauth_server,
             auth_server::get_pending_auth_code,
-            auth_server::get_pending_auth_tokens,
             // System settings commands
             #[cfg(target_os = "macos")]
             utils::open_system_settings,

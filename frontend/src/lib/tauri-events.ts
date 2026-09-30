@@ -22,7 +22,6 @@ export const TauriEvent = {
 
   // ── Auth (OAuth localhost server) ─────────────────────────────────────────
   AUTH_CODE_RECEIVED: 'auth-code-received',
-  AUTH_TOKENS_RECEIVED: 'auth-tokens-received',
   AUTH_SERVER_STOPPED: 'auth-server-stopped',
 
   // ── Grabación ─────────────────────────────────────────────────────────────

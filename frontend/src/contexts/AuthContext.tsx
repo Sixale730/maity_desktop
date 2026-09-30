@@ -17,7 +17,7 @@ import { withTimeout as withDeadline } from '@/lib/withTimeout'
 import { TauriEvent } from '@/lib/tauri-events'
 import {
   extractQueryParams,
-  extractTokensFromUrl,
+  isAuthDeepLink,
   extractAuthCode,
   extractAuthError,
 } from '@/lib/authCallbackUrl'
@@ -53,20 +53,6 @@ interface AuthContextType {
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
-
-// Prefijos de deep link que procesa este contexto:
-// - maity://auth/callback  → OAuth social. Es el FALLBACK cuando `start_oauth_server` no
-//   pudo hacer bind (p. ej. sandbox de App Store sin `network.server`, puerto ocupado).
-//   Con `flowType: 'pkce'` (lib/supabase.ts) Supabase manda `?code=` en el query — NO
-//   tokens en el fragment — y también puede mandar `?error=`. El fragment
-//   `#access_token` se conserva por el flujo implícito legacy. Parsers: lib/authCallbackUrl.ts.
-// - maity://auth/confirm   → verificación de email (token_hash en el query, reenviado
-//   por la página web maity.cloud/auth/confirm; canjearlo aquí deja la sesión en el desktop)
-const AUTH_DEEP_LINK_PREFIXES = ['maity://auth/callback', 'maity://auth/confirm'] as const
-
-function isAuthDeepLink(url: string): boolean {
-  return AUTH_DEEP_LINK_PREFIXES.some((prefix) => url.startsWith(prefix))
-}
 
 /**
  * Siembra en Rust la sesión Supabase (URL + anon key + par de tokens + maityUser.id).
@@ -348,8 +334,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
-  // Handle a deep-link URL: OAuth (auth/callback: ?code= PKCE, ?error=, o tokens en el
-  // fragment) o verificación de email (auth/confirm)
+  // OAuth accepts only PKCE codes or provider errors; email confirmation uses verifyOtp.
   const handleDeepLinkCallback = useCallback(async (url: string) => {
     if (!isAuthDeepLink(url)) return
     if (isHandlingCallback.current) return
@@ -403,11 +388,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setError(null)
 
     // El provider rechazó o el usuario canceló: Supabase redirige con ?error=… No hay
-    // nada que canjear; el detalle va al log, al usuario un mensaje fijo.
+    // nada que canjear. No registrar parámetros arbitrarios del callback.
     const authError = extractAuthError(url)
     if (authError) {
-      console.warn('[Auth] OAuth callback returned an error:', authError)
-      void fileLogger.warn('auth_context', 'oauth deep link: provider error', authError)
+      console.warn('[Auth] OAuth callback returned a provider error')
+      void fileLogger.warn('auth_context', 'oauth deep link: provider error')
       setError('Sign-in was cancelled or rejected by the provider. Please try again.')
       isHandlingCallback.current = false
       return
@@ -427,37 +412,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return
     }
 
-    // Flujo implícito (legacy): tokens en el fragment.
-    const tokens = extractTokensFromUrl(url)
-    if (!tokens) {
-      console.error('[Auth] Failed to extract tokens from callback URL')
-      void fileLogger.error('auth_context', 'oauth deep link: no code, no error, no tokens')
-      setError('Failed to complete sign-in. Please try again.')
-      isHandlingCallback.current = false
-      return
-    }
-
-    try {
-      const { data, error: sessionError } = await supabase.auth.setSession({
-        access_token: tokens.accessToken,
-        refresh_token: tokens.refreshToken,
-      })
-
-      if (sessionError) {
-        console.error('[Auth] Failed to set session:', sessionError)
-        setError('Failed to complete sign-in. Please try again.')
-      } else if (data.session) {
-        logger.debug('[Auth] Session established successfully')
-        setSession(data.session)
-        setUser(data.session.user)
-        await fetchOrCreateMaityUserRef.current(data.session.user)
-      }
-    } catch (err) {
-      console.error('[Auth] Error setting session:', err)
-      setError('An unexpected error occurred during sign-in.')
-    } finally {
-      isHandlingCallback.current = false
-    }
+    void fileLogger.warn('auth_context', 'oauth deep link: invalid callback')
+    setError('No se pudo completar el inicio de sesión. Vuelve a iniciarlo desde Maity.')
+    isHandlingCallback.current = false
   }, [exchangePkceCode])
 
   // Initialize auth: restore session and subscribe to changes
@@ -580,7 +537,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(newSession?.user ?? null)
 
         if (newSession?.user) {
-          // Skip if a callback handler (processAuthCode/processAuthTokens/handleDeepLinkCallback)
+          // Skip if a callback handler (processAuthCode/handleDeepLinkCallback)
           // is already active — it will call fetchOrCreateMaityUser after establishing the session
           if (isHandlingCallback.current) {
             logger.debug('[Auth] Skipping fetchOrCreateMaityUser in onAuthStateChange (callback handler active)')
@@ -606,63 +563,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       authSubscription?.data.subscription.unsubscribe()
     }
   }, []) // Sin dependencias - solo se ejecuta una vez al montar
-
-  // Helper: process tokens received from OAuth server (shared by listener and polling fallback)
-  const processAuthTokens = useCallback(async (access_token: string, refresh_token: string) => {
-    if (isHandlingCallback.current) return
-    isHandlingCallback.current = true
-
-    logger.debug('[Auth] Processing auth tokens')
-    setError(null)
-
-    try {
-      const { data, error: sessionError } = await supabase.auth.setSession({
-        access_token,
-        refresh_token,
-      })
-
-      if (sessionError) {
-        console.error('[Auth] Failed to set session from tokens:', sessionError)
-        setError('Failed to complete sign-in. Please try again.')
-      } else if (data.session) {
-        logger.debug('[Auth] Session established from tokens')
-        setSession(data.session)
-        setUser(data.session.user)
-        await fetchOrCreateMaityUserRef.current(data.session.user)
-      }
-    } catch (err) {
-      console.error('[Auth] Error setting session from tokens:', err)
-      setError('An unexpected error occurred during sign-in.')
-    } finally {
-      isHandlingCallback.current = false
-    }
-  }, [])
-
-  // Listen for auth tokens from the localhost OAuth server (primary on Windows)
-  useEffect(() => {
-    const subs = createSubscriptionGroup()
-    subs.on<{ access_token: string; refresh_token: string }>(
-      TauriEvent.AUTH_TOKENS_RECEIVED,
-      async (event) => {
-        const { access_token, refresh_token } = event.payload
-        await processAuthTokens(access_token, refresh_token)
-      }
-    )
-
-    // Polling fallback: check if tokens arrived before listener was ready
-    invoke<{ access_token: string; refresh_token: string } | null>('get_pending_auth_tokens')
-      .then(async (pending) => {
-        if (pending) {
-          logger.debug('[Auth] Found pending auth tokens via polling fallback')
-          await processAuthTokens(pending.access_token, pending.refresh_token)
-        }
-      })
-      .catch((err) => {
-        logger.debug('[Auth] get_pending_auth_tokens not available:', err)
-      })
-
-    return () => subs.dispose()
-  }, [processAuthTokens])
 
   // Puente Rust → supabase-js: Rust refresca la sesión por su cuenta cuando la
   // ventana está oculta (sync headless). El refresh_token de Supabase ROTA en
@@ -833,7 +733,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (data.url) {
         // Open the OAuth URL in the system browser
-        logger.debug('[Auth] Opening OAuth URL in system browser:', data.url)
+        logger.debug('[Auth] Opening OAuth URL in system browser')
         await invoke('open_external_url', { url: data.url })
       }
     } catch (err) {

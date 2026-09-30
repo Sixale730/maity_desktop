@@ -34,7 +34,7 @@ const PATTERNS: RegExp[] = [
 const BASELINE: Record<string, number> = {
   'app/(main)': 11,
   components: 2,
-  'components/Auth': 1,
+  'components/Auth': 0,
   'components/coach': 1,
   'components/ConfirmationModal': 2,
   'components/DatabaseImport': 7,
