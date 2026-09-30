@@ -472,6 +472,13 @@ async fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
 }
 
 #[tauri::command]
+async fn snapshot_audio_devices() -> Result<Vec<AudioDevice>, String> {
+    audio::devices::snapshot_device_names()
+        .await
+        .map_err(|e| format!("Failed to snapshot audio devices: {}", e))
+}
+
+#[tauri::command]
 async fn trigger_microphone_permission() -> Result<bool, String> {
     trigger_audio_permission()
         .map_err(|e| format!("Failed to trigger microphone permission: {}", e))
@@ -1583,6 +1590,7 @@ pub fn run() {
             canary_engine::commands::canary_cancel_download,
             canary_engine::commands::canary_delete_model,
             get_audio_devices,
+            snapshot_audio_devices,
             trigger_microphone_permission,
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
