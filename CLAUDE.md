@@ -37,6 +37,8 @@ Los post-mortems y reglas detalladas viven en `docs/`. **Antes de modificar cód
 | Telemetría (catálogo, heartbeats, mem_sampler, bundle de incidente) | `docs/TELEMETRIA.md` |
 | Auditoría de recursos sep-2026 (hallazgos #NN) | `docs/AUDITORIA_RECURSOS_2026-09-02.md` |
 | Plan de migración a transcripción por lote (fases F0-F6 + estado) | `docs/PLAN_MIGRACION_LOTE.md` |
+| Experimentos de STT: qué se midió, qué falta, qué se descartó (modelos, decoders, hilos) | `docs/BENCHMARKS_STT.md` |
+| Parakeet en Handy y Meetily, mediciones de CPU/RAM del lote y plan del hotfix 0.2.64 | `docs/INVESTIGACION_PARAKEET_HANDY_MEETILY.md` |
 
 ## Skills (Slash Commands)
 
@@ -44,6 +46,7 @@ Los post-mortems y reglas detalladas viven en `docs/`. **Antes de modificar cód
 - **`/store-msix`** — Empaqueta y publica en la Microsoft Store (pipeline independiente del build normal; sin Certum, sin updater de Tauri). Definicion: `.claude/skills/store-msix/SKILL.md`
 - **`/store-listing`** — Ficha de la Store (Partner Center): abre los assets de `store_listing_assets/` y los textos copiables. Definicion: `.claude/skills/store-listing/SKILL.md`
 - **`/piloto-analisis [empresa|company_id] [desde] [hasta]`** — Analiza un piloto empresarial desde Supabase: entregable A (notas técnicas internas) + B (artifact HTML para el manager del cliente, conductas sin jerga ni KPIs de volumen). Definicion: `.claude/skills/piloto-analisis/SKILL.md`
+- **`/stt-bench`** — Banco de pruebas de transcripción: proceso para comparar modelos/decoders con referencia, datasets en español y la regla de registrar TODO experimento en `docs/BENCHMARKS_STT.md` (el resultado de Ultra contra v3 se perdió por no registrarlo). Definicion: `.claude/skills/stt-bench/SKILL.md`
 
 **Reglas de canales (detalle en `docs/CANALES_DISTRIBUCION.md`):**
 - **Las migraciones de DB deben ser ADITIVAS** (version-skew dentro de cada canal; la Store va días atrás por certificación). Un `DROP`/`RENAME` rompe versiones viejas y el build compila verde igual.
