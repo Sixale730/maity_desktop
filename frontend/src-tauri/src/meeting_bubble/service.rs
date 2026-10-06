@@ -29,11 +29,18 @@ use tauri_plugin_store::StoreExt;
 use super::classify::MeetingApp;
 use super::ownership;
 use super::signal;
-use super::tracker::{BubblePhase, BubbleState, Source, TickOutput, Tracker, TrackerAction};
+use super::tracker::{
+    AnnounceKind, BubblePhase, BubbleState, Source, SourceKind, TickOutput, Tracker,
+    TrackerAction,
+};
 use super::MEETING_BUBBLE_KILL_SWITCH;
 use crate::audio::recording_phase::{self, RecordingPhase};
 use crate::audio::recording_preferences::RecordingPreferences;
 use crate::events;
+use crate::logging::telemetry::catalog;
+use crate::logging::telemetry::context::process_session_id;
+use crate::logging::telemetry::emit::emit_event;
+use crate::logging::telemetry::status::TelemetryStatus;
 
 /// Periodo de lectura de la señal.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -186,6 +193,115 @@ pub fn meeting_bubble_enabled_from_store_value(value: Option<serde_json::Value>)
         .meeting_bubble_enabled
 }
 
+// ── Telemetría (AC-11): payloads puros + emisión ────────────────────────────
+
+fn source_str(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Desktop => "desktop",
+        SourceKind::Browser => "browser",
+    }
+}
+
+fn bubble_str(kind: AnnounceKind) -> &'static str {
+    match kind {
+        AnnounceKind::Offered => "offered",
+        AnnounceKind::Confirm => "confirm",
+        AnnounceKind::Silent => "silent",
+    }
+}
+
+fn platform_str() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "other"
+    }
+}
+
+/// Payload de `meeting.detected`.
+pub fn detected_payload(
+    meeting: MeetingApp,
+    kind: SourceKind,
+    bubble: AnnounceKind,
+    platform: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "app": meeting.label(),
+        "source": source_str(kind),
+        "platform": platform,
+        "bubble": bubble_str(bubble),
+    })
+}
+
+/// Segundos enteros entre el último anuncio y `now_ms` (`None` sin anuncio).
+pub fn secs_since_detected(last: Option<(MeetingApp, i64)>, now_ms: i64) -> Option<i64> {
+    last.map(|(_, at)| ((now_ms - at).max(0)) / 1000)
+}
+
+/// Payload de `meeting.bubble_action`. `action`: `start|dismiss|timeout|
+/// keep_recording|auto_stop`.
+pub fn action_payload(
+    action: &str,
+    meeting: Option<MeetingApp>,
+    secs_since_detected: Option<i64>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action": action,
+        "app": meeting.map(|m| m.label()),
+        "secs_since_detected": secs_since_detected,
+    })
+}
+
+async fn emit_detected<R: Runtime>(
+    app: &AppHandle<R>,
+    meeting: MeetingApp,
+    kind: SourceKind,
+    bubble: AnnounceKind,
+) {
+    emit_event(
+        app,
+        process_session_id(),
+        catalog::MEETING_DETECTED,
+        detected_payload(meeting, kind, bubble, platform_str()),
+        Some(TelemetryStatus::Ok),
+        None,
+        None,
+    )
+    .await;
+}
+
+/// Emite `meeting.bubble_action`. `error` solo para un `auto_stop` fallido.
+/// `app` y `secs_since_detected` salen del último anuncio del servicio.
+pub(crate) async fn emit_bubble_action<R: Runtime>(
+    app: &AppHandle<R>,
+    action: &str,
+    error: Option<&str>,
+) {
+    let last = service().last_announced();
+    let payload = action_payload(
+        action,
+        last.map(|(m, _)| m),
+        secs_since_detected(last, now_ms()),
+    );
+    let status = if error.is_some() {
+        TelemetryStatus::Error
+    } else {
+        TelemetryStatus::Ok
+    };
+    emit_event(
+        app,
+        process_session_id(),
+        catalog::MEETING_BUBBLE_ACTION,
+        payload,
+        Some(status),
+        error,
+        None,
+    )
+    .await;
+}
+
 // ── E/S ─────────────────────────────────────────────────────────────────────
 
 fn now_ms() -> i64 {
@@ -299,9 +415,11 @@ async fn run_loop<R: Runtime>(app: AppHandle<R>) {
                         kind,
                         bubble
                     );
+                    emit_detected(&app, meeting, kind, bubble).await;
                 }
                 TrackerAction::Timeout { app: meeting } => {
                     info!("meeting_bubble: aviso sin respuesta (timeout) app={}", meeting.label());
+                    emit_bubble_action(&app, "timeout", None).await;
                 }
                 TrackerAction::SessionEnded { app: meeting } => {
                     info!("meeting_bubble: la reunión terminó app={}", meeting.label());
@@ -329,8 +447,14 @@ async fn auto_stop<R: Runtime>(app: &AppHandle<R>, meeting: MeetingApp) {
     }
     info!("meeting_bubble: auto-stop de la grabación propia app={}", meeting.label());
     match crate::coach::commands::coach_float_stop_recording(app.clone()).await {
-        Ok(()) => info!("meeting_bubble: auto-stop completado"),
-        Err(e) => error!("meeting_bubble: auto-stop falló: {}", e),
+        Ok(()) => {
+            info!("meeting_bubble: auto-stop completado");
+            emit_bubble_action(app, "auto_stop", None).await;
+        }
+        Err(e) => {
+            error!("meeting_bubble: auto-stop falló: {}", e);
+            emit_bubble_action(app, "auto_stop", Some(&e.to_string())).await;
+        }
     }
     ownership::set_owned(false);
 }
@@ -347,6 +471,44 @@ mod tests {
             app: MeetingApp::Zoom,
             kind: SourceKind::Desktop,
         }
+    }
+
+    #[test]
+    fn detected_payload_has_the_contract_keys() {
+        let v = detected_payload(
+            MeetingApp::GoogleMeet,
+            SourceKind::Browser,
+            AnnounceKind::Offered,
+            "windows",
+        );
+        assert_eq!(v["app"], "Google Meet");
+        assert_eq!(v["source"], "browser");
+        assert_eq!(v["platform"], "windows");
+        assert_eq!(v["bubble"], "offered");
+        assert_eq!(
+            detected_payload(MeetingApp::Zoom, SourceKind::Desktop, AnnounceKind::Confirm, "macos")
+                ["bubble"],
+            "confirm"
+        );
+        assert_eq!(
+            detected_payload(MeetingApp::Zoom, SourceKind::Desktop, AnnounceKind::Silent, "macos")
+                ["bubble"],
+            "silent"
+        );
+    }
+
+    #[test]
+    fn action_payload_and_secs_since_detected() {
+        let last = Some((MeetingApp::Zoom, T0));
+        assert_eq!(secs_since_detected(last, T0 + 12_999), Some(12));
+        assert_eq!(secs_since_detected(last, T0 - 5), Some(0));
+        assert_eq!(secs_since_detected(None, T0), None);
+        let v = action_payload("auto_stop", Some(MeetingApp::Zoom), Some(61));
+        assert_eq!(v["action"], "auto_stop");
+        assert_eq!(v["app"], "Zoom");
+        assert_eq!(v["secs_since_detected"], 61);
+        let v = action_payload("dismiss", None, None);
+        assert!(v["app"].is_null() && v["secs_since_detected"].is_null());
     }
 
     #[test]
