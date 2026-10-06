@@ -48,6 +48,7 @@ pub mod events;
 pub mod file_export;
 pub mod llm;
 pub mod logging;
+pub mod meeting_bubble;
 pub mod meeting_detector;
 pub mod scheduled_recording;
 pub mod notifications;
