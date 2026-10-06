@@ -184,10 +184,16 @@ impl OnnxSessionLifecycle {
         true
     }
 
-    /// Devuelve el conteo actual sin modificarlo. Útil para tests y diagnóstico.
-    #[cfg(test)]
+    /// Devuelve el conteo actual sin modificarlo. Útil para tests, logs y diagnóstico.
     pub fn current_count(&self) -> u64 {
         self.inference_count.load(Ordering::Relaxed)
+    }
+
+    /// Vuelve el contador de inferencias a cero (carga fresca del modelo: el
+    /// conteo hacia `recycle_every` arranca de nuevo). No toca `last_recycle`.
+    /// Devuelve el conteo descartado.
+    pub fn reset(&self) -> u64 {
+        self.inference_count.swap(0, Ordering::AcqRel)
     }
 }
 
@@ -205,6 +211,29 @@ mod tests {
         assert_eq!(lc.note_inference(), 2);
         assert_eq!(lc.note_inference(), 3);
         assert_eq!(lc.current_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn reset_pone_el_contador_en_cero_y_maybe_recycle_no_dispara() {
+        let lc = OnnxSessionLifecycle::new("test", 3, Duration::from_millis(0));
+        let dispara = Arc::new(AtomicU32::new(0));
+
+        for _ in 0..3 {
+            lc.note_inference();
+        }
+        assert_eq!(lc.reset(), 3, "devuelve el conteo descartado");
+        assert_eq!(lc.current_count(), 0);
+
+        let d = dispara.clone();
+        lc.maybe_recycle(move || {
+            let d = d.clone();
+            async move {
+                d.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dispara.load(Ordering::SeqCst), 0, "tras reset no debe reciclar");
     }
 
     #[tokio::test]
