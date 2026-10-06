@@ -15,6 +15,12 @@
 // (hangover + merge gap = 800 ms) de silencio CONTINUO; huecos menores quedan
 // dentro de la región (con su silencio, que a un modelo por lotes no le
 // estorba). Al cerrar, la cola de silencio se recorta al hangover (500 ms).
+//
+// Hotfix 0.2.64 (AC-17): desde aquí se define el trait `VoiceGate`, que
+// implementan esta compuerta y `SileroGate` (`silero_gate.rs`). El detector del
+// lote lo elige `remote_config` (`vad: silero|energy`, default `silero`); esta
+// compuerta queda como alternativa y como respaldo si Silero no carga
+// (`EnergyFallbackGate`, `"energy_fallback"`). Sus constantes NO cambian.
 
 use std::collections::VecDeque;
 
@@ -63,6 +69,62 @@ pub(crate) struct VoicedRegion {
 impl VoicedRegion {
     pub(crate) fn duration_secs(&self) -> f64 {
         self.samples.len() as f64 / SAMPLE_RATE as f64
+    }
+}
+
+/// Detector de voz del lote (hotfix 0.2.64, AC-17): lo implementan la
+/// compuerta de energía (`"energy"`) y Silero (`"silero"`, `silero_gate.rs`).
+/// Contrato común: alimentar mono 16 kHz con `push` (ventanas de cualquier
+/// tamaño), drenar regiones cerradas con `take_closed` y cerrar el canal con
+/// `finish`. Toda `VoicedRegion` sale alineada a `BLOCK_SAMPLES`, con un RMS
+/// por bloque (invariante del chunker) y con muestras ya filtradas DC + HP.
+/// `Send`: el gate vive a través de los `.await` del job, que corre en una task.
+pub(crate) trait VoiceGate: Send {
+    fn push(&mut self, samples: &[f32]);
+    fn take_closed(&mut self) -> Vec<VoicedRegion>;
+    fn finish(&mut self) -> Vec<VoicedRegion>;
+    /// Nombre para métricas/telemetría: `silero|energy|energy_fallback`.
+    fn kind(&self) -> &'static str;
+}
+
+impl VoiceGate for EnergyGate {
+    fn push(&mut self, samples: &[f32]) {
+        EnergyGate::push(self, samples)
+    }
+    fn take_closed(&mut self) -> Vec<VoicedRegion> {
+        EnergyGate::take_closed(self)
+    }
+    fn finish(&mut self) -> Vec<VoicedRegion> {
+        EnergyGate::finish(self)
+    }
+    fn kind(&self) -> &'static str {
+        "energy"
+    }
+}
+
+/// La compuerta de energía usada como RESPALDO porque Silero no cargó: mismo
+/// comportamiento, pero se reporta como `"energy_fallback"` para que la
+/// telemetría distinga "se pidió energía" de "se pidió Silero y falló".
+pub(crate) struct EnergyFallbackGate(EnergyGate);
+
+impl EnergyFallbackGate {
+    pub(crate) fn new() -> Self {
+        Self(EnergyGate::new())
+    }
+}
+
+impl VoiceGate for EnergyFallbackGate {
+    fn push(&mut self, samples: &[f32]) {
+        self.0.push(samples)
+    }
+    fn take_closed(&mut self) -> Vec<VoicedRegion> {
+        self.0.take_closed()
+    }
+    fn finish(&mut self) -> Vec<VoicedRegion> {
+        self.0.finish()
+    }
+    fn kind(&self) -> &'static str {
+        "energy_fallback"
     }
 }
 
@@ -431,5 +493,45 @@ mod tests {
         regions.extend(gate.finish());
         let kept = total_voiced_secs(&regions);
         assert!((30.0..90.0).contains(&kept), "conservó {kept:.1} s de ruido estable");
+    }
+
+    /// Corre un gate por el trait (como lo hace el transcriptor).
+    fn run_dyn(gate: &mut dyn VoiceGate, audio: &[f32]) -> Vec<VoicedRegion> {
+        gate.push(audio);
+        let mut regions = gate.take_closed();
+        regions.extend(gate.finish());
+        regions
+    }
+
+    #[test]
+    fn voice_gate_delega_en_energy_gate_y_reporta_su_kind() {
+        let mut audio = silence(10);
+        audio.extend(voice(20));
+        audio.extend(silence(20));
+        audio.extend(voice(12));
+        audio.extend(silence(20));
+
+        let mut directo = EnergyGate::new();
+        directo.push(&audio);
+        let mut esperado = directo.take_closed();
+        esperado.extend(directo.finish());
+
+        let mut por_trait = EnergyGate::new();
+        assert_eq!(VoiceGate::kind(&por_trait), "energy");
+        let obtenido = run_dyn(&mut por_trait, &audio);
+
+        let mut respaldo = EnergyFallbackGate::new();
+        assert_eq!(respaldo.kind(), "energy_fallback");
+        let de_respaldo = run_dyn(&mut respaldo, &audio);
+
+        assert_eq!(esperado.len(), 2);
+        for regions in [&obtenido, &de_respaldo] {
+            assert_eq!(regions.len(), esperado.len());
+            for (a, b) in regions.iter().zip(esperado.iter()) {
+                assert_eq!(a.start_sample_abs, b.start_sample_abs);
+                assert_eq!(a.samples.len(), b.samples.len());
+                assert_eq!(a.samples.len(), a.block_rms.len() * BLOCK_SAMPLES);
+            }
+        }
     }
 }

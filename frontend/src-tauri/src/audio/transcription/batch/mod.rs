@@ -2,7 +2,7 @@
 //
 // Transcripción por LOTE (F1 de la migración, sep-2026): en vez de transcribir
 // en vivo durante la grabación, el audio.mp4 ya grabado se decodifica por
-// canal, se filtra voz con una compuerta de energía (sin Silero), se trocea en
+// canal, se filtra voz (Silero o compuerta de energía, ver abajo), se trocea en
 // chunks de 10-30 s y se transcribe con Parakeet — escribiendo el MISMO
 // `transcripts.json` que consume `finalize_segment_native`, así el conteo de
 // palabras, Saved/Discarded/Failed, SQLite y sync_queue se reusan sin tocar.
@@ -15,6 +15,11 @@
 // (instrumento de WER/RTF); `remote_config` (0.2.64) trae el tuning con
 // defaults compilados y caché local; la cola persistente y el planificador híbrido con
 // `pressure_level()` llegan en F2.
+//
+// Hotfix 0.2.64 (D3): el detector de voz del lote va detrás del trait
+// `energy_gate::VoiceGate`; por defecto Silero (`silero_gate`, su propio
+// procesador, sin modelo residente), con la compuerta de energía como
+// alternativa (`vad: energy`) y como respaldo si Silero no carga.
 
 pub mod chunker;
 pub mod decoder;
@@ -22,6 +27,7 @@ pub mod energy_gate;
 pub mod planner;
 pub mod presence;
 pub mod remote_config;
+pub mod silero_gate;
 pub mod transcriber;
 pub mod writer;
 
