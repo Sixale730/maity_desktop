@@ -35,6 +35,11 @@ impl MeetingApp {
 pub enum Browser {
     Chrome,
     Edge,
+    Opera,
+    Brave,
+    Vivaldi,
+    Arc,
+    Firefox,
 }
 
 /// Lo que devuelve el clasificador antes de mirar títulos de ventana.
@@ -48,6 +53,8 @@ const SELF_EXE: &str = "maity-desktop.exe";
 const SELF_PFN: &str = "sixale.maity_q5b9hqhck1xz0";
 const SELF_BUNDLE_PREFIX: &str = "com.maity.ai";
 const TEAMS_PFN: &str = "msteams_8wekyb3d8bbwe";
+/// Arc en Windows es MSIX: su PFN es `TheBrowserCompany.Arc_<publisherId>`.
+const ARC_PFN_PREFIX: &str = "thebrowsercompany.arc_";
 
 /// Nombre de archivo tras el último `#`, `\` o `/`.
 fn file_name(id: &str) -> &str {
@@ -72,8 +79,22 @@ pub fn classify_windows_nonpackaged(key_name: &str) -> Option<MicUser> {
         "webex.exe" | "webexmta.exe" | "ciscowebexstart.exe" | "atmgr.exe"
         | "ciscocollabhost.exe" => Some(MicUser::App(MeetingApp::Webex)),
         "slack.exe" => Some(MicUser::App(MeetingApp::Slack)),
-        "chrome.exe" => Some(MicUser::Browser(Browser::Chrome)),
-        "msedge.exe" => Some(MicUser::Browser(Browser::Edge)),
+        other => classify_browser_exe(other).map(MicUser::Browser),
+    }
+}
+
+/// Nombre de exe (sin ruta) de un navegador de la allow-list, exacto y sin
+/// distinguir mayúsculas. Opera y Opera GX comparten `opera.exe`; Arc en
+/// Windows es MSIX (`arc.exe`).
+pub fn classify_browser_exe(exe_name: &str) -> Option<Browser> {
+    match file_name(exe_name.trim()).to_lowercase().as_str() {
+        "chrome.exe" => Some(Browser::Chrome),
+        "msedge.exe" => Some(Browser::Edge),
+        "opera.exe" => Some(Browser::Opera),
+        "brave.exe" => Some(Browser::Brave),
+        "vivaldi.exe" => Some(Browser::Vivaldi),
+        "arc.exe" => Some(Browser::Arc),
+        "firefox.exe" => Some(Browser::Firefox),
         _ => None,
     }
 }
@@ -83,8 +104,11 @@ pub fn classify_windows_packaged(pfn: &str) -> Option<MicUser> {
     if is_self(pfn) {
         return None;
     }
-    if pfn.trim().to_lowercase() == TEAMS_PFN {
+    let lower = pfn.trim().to_lowercase();
+    if lower == TEAMS_PFN {
         Some(MicUser::App(MeetingApp::Teams))
+    } else if lower.starts_with(ARC_PFN_PREFIX) && lower.len() > ARC_PFN_PREFIX.len() {
+        Some(MicUser::Browser(Browser::Arc))
     } else {
         None
     }
@@ -116,22 +140,63 @@ pub fn classify_macos_bundle(bundle_id: &str) -> Option<MicUser> {
         Some(MicUser::Browser(Browser::Chrome))
     } else if m("com.microsoft.edgemac") {
         Some(MicUser::Browser(Browser::Edge))
+    } else if m("com.operasoftware.Opera") || m("com.operasoftware.OperaGX") {
+        Some(MicUser::Browser(Browser::Opera))
+    } else if m("com.brave.Browser") {
+        Some(MicUser::Browser(Browser::Brave))
+    } else if m("com.vivaldi.Vivaldi") {
+        Some(MicUser::Browser(Browser::Vivaldi))
+    } else if m("company.thebrowser.Browser") {
+        Some(MicUser::Browser(Browser::Arc))
+    } else if m("org.mozilla.firefox") {
+        Some(MicUser::Browser(Browser::Firefox))
     } else {
         None
     }
 }
 
+/// `s` empieza con un código de sala de Meet: `xxx-xxxx-xxx` (minúsculas),
+/// seguido de fin de cadena o de un carácter que no sea letra.
+fn has_meet_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    let groups = [3usize, 4, 3];
+    let mut i = 0;
+    for (gi, len) in groups.iter().enumerate() {
+        for _ in 0..*len {
+            if i >= b.len() || !b[i].is_ascii_lowercase() {
+                return false;
+            }
+            i += 1;
+        }
+        if gi < groups.len() - 1 {
+            if i >= b.len() || b[i] != b'-' {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    i == b.len() || !b[i].is_ascii_alphabetic()
+}
+
 /// Título completo de ventana de un navegador -> reunión web, si aplica.
+///
+/// Desde la enmienda del 2026-10-06 basta el título (sin mic) para contar como
+/// reunión, así que los patrones son estrictos: Meet SOLO con código de sala
+/// (la portada "Google Meet" no es reunión) y Zoom web sin "Zoom Workplace"
+/// (portada de la app web). Teams web conserva `| microsoft teams`: riesgo
+/// aceptado por Julio (también lo llevan páginas de chat).
 pub fn classify_browser_title(title: &str) -> Option<MeetingApp> {
     let t = title.trim().to_lowercase();
-    if t.starts_with("meet - ") || t.starts_with("meet \u{2013} ") || t.contains("google meet") {
+    // Meet titula la pestaña `Meet: abc-defg-hij` (formato vigente, visto en
+    // Opera GX el 2026-10-06); `Meet - …`/`Meet – …` es el formato anterior.
+    let meet_rest = ["meet: ", "meet - ", "meet \u{2013} "]
+        .iter()
+        .find_map(|p| t.strip_prefix(p));
+    if meet_rest.is_some_and(has_meet_code) {
         Some(MeetingApp::GoogleMeet)
     } else if t.contains("| microsoft teams") {
         Some(MeetingApp::TeamsWeb)
-    } else if t.contains("zoom meeting")
-        || t.contains("reuni\u{00f3}n de zoom")
-        || t.contains("zoom workplace")
-    {
+    } else if t.contains("zoom meeting") || t.contains("reuni\u{00f3}n de zoom") {
         Some(MeetingApp::ZoomWeb)
     } else {
         None
@@ -186,6 +251,23 @@ mod tests {
             classify_windows_nonpackaged("C:#Program Files (x86)#Microsoft#Edge#Application#msedge.exe"),
             br(Browser::Edge)
         );
+        // Rutas reales de la PC de Julio (ConsentStore, 2026-10-06).
+        assert_eq!(
+            classify_windows_nonpackaged("C:#Users#jagv1#AppData#Local#Programs#Opera GX#opera.exe"),
+            br(Browser::Opera)
+        );
+        assert_eq!(
+            classify_windows_nonpackaged("C:#Program Files#BraveSoftware#Brave-Browser#Application#brave.exe"),
+            br(Browser::Brave)
+        );
+        assert_eq!(
+            classify_windows_nonpackaged("C:#Users#x#AppData#Local#Vivaldi#Application#vivaldi.exe"),
+            br(Browser::Vivaldi)
+        );
+        assert_eq!(
+            classify_windows_nonpackaged("C:#Program Files#Mozilla Firefox#firefox.exe"),
+            br(Browser::Firefox)
+        );
     }
 
     #[test]
@@ -193,8 +275,7 @@ mod tests {
         for k in [
             "C:#Users#jagv1#AppData#Local#WisprFlow#app-1.5.1095#Wispr Flow.exe",
             "C:#Program Files#obs-studio#bin#64bit#obs64.exe",
-            "C:#Program Files#BraveSoftware#Brave-Browser#Application#brave.exe",
-            "C:#Program Files#Opera#opera.exe",
+            "C:#Program Files#Opera#launcher.exe",
             "C:#Users#x#AppData#Local#Programs#Microsoft VS Code#Code.exe",
         ] {
             assert_eq!(classify_windows_nonpackaged(k), None, "{k}");
@@ -237,6 +318,13 @@ mod tests {
     }
 
     #[test]
+    fn packaged_arc_browser() {
+        assert_eq!(classify_windows_packaged("TheBrowserCompany.Arc_ttt1ap7aakyb4"), br(Browser::Arc));
+        assert_eq!(classify_windows_packaged("TheBrowserCompany.Arc_"), None);
+        assert_eq!(classify_windows_packaged("TheBrowserCompany.Archive_x"), None);
+    }
+
+    #[test]
     fn packaged_rejects_others_and_self() {
         assert_eq!(classify_windows_packaged("5319275A.WhatsAppDesktop_cv1g1gvanyjgm"), None);
         assert_eq!(classify_windows_packaged("Microsoft.OutlookForWindows_8wekyb3d8bbwe"), None);
@@ -255,6 +343,13 @@ mod tests {
         assert_eq!(classify_macos_bundle("com.google.Chrome"), br(Browser::Chrome));
         assert_eq!(classify_macos_bundle("com.google.Chrome.helper.Renderer"), br(Browser::Chrome));
         assert_eq!(classify_macos_bundle("com.microsoft.edgemac"), br(Browser::Edge));
+        assert_eq!(classify_macos_bundle("com.operasoftware.Opera"), br(Browser::Opera));
+        assert_eq!(classify_macos_bundle("com.operasoftware.OperaGX"), br(Browser::Opera));
+        assert_eq!(classify_macos_bundle("com.brave.Browser"), br(Browser::Brave));
+        assert_eq!(classify_macos_bundle("com.brave.Browser.helper"), br(Browser::Brave));
+        assert_eq!(classify_macos_bundle("com.vivaldi.Vivaldi"), br(Browser::Vivaldi));
+        assert_eq!(classify_macos_bundle("company.thebrowser.Browser"), br(Browser::Arc));
+        assert_eq!(classify_macos_bundle("org.mozilla.firefox"), br(Browser::Firefox));
     }
 
     #[test]
@@ -272,8 +367,28 @@ mod tests {
     fn browser_titles_meet() {
         assert_eq!(classify_browser_title("Meet - abc-defg-hij - Google Chrome"), Some(MeetingApp::GoogleMeet));
         assert_eq!(classify_browser_title("Meet \u{2013} abc-defg-hij - Google Chrome"), Some(MeetingApp::GoogleMeet));
-        assert_eq!(classify_browser_title("Google Meet - Microsoft Edge"), Some(MeetingApp::GoogleMeet));
-        assert_eq!(classify_browser_title("MEET - abc"), Some(MeetingApp::GoogleMeet));
+        assert_eq!(classify_browser_title("MEET - ABC-DEFG-HIJ"), Some(MeetingApp::GoogleMeet));
+        assert_eq!(classify_browser_title("Meet: abc-defg-hij"), Some(MeetingApp::GoogleMeet));
+        // Formato vigente (título real de Opera GX, 2026-10-06).
+        assert_eq!(classify_browser_title("Meet: fre-nnqe-mkr - Opera"), Some(MeetingApp::GoogleMeet));
+        assert_eq!(classify_browser_title("Meet: abc-defg-hij - Google Chrome"), Some(MeetingApp::GoogleMeet));
+    }
+
+    #[test]
+    fn browser_titles_meet_requires_room_code() {
+        // Portada de Meet y títulos sin código de sala: no son reunión.
+        for t in [
+            "Google Meet - Opera",
+            "Google Meet - Microsoft Edge",
+            "Meet - abc",
+            "Meet: notas.txt - Notepad",
+            "Meet: abc-defg-hijk - Google Chrome",
+            "Meet: ab-defg-hij - Google Chrome",
+            "Meet: abc-def-hij - Google Chrome",
+            "Meet: 123-4567-890 - Google Chrome",
+        ] {
+            assert_eq!(classify_browser_title(t), None, "{t}");
+        }
     }
 
     #[test]
@@ -281,8 +396,31 @@ mod tests {
         assert_eq!(classify_browser_title("Standup | Microsoft Teams - Google Chrome"), Some(MeetingApp::TeamsWeb));
         assert_eq!(classify_browser_title("Zoom Meeting - Google Chrome"), Some(MeetingApp::ZoomWeb));
         assert_eq!(classify_browser_title("Reuni\u{00f3}n de Zoom - Microsoft Edge"), Some(MeetingApp::ZoomWeb));
-        assert_eq!(classify_browser_title("Zoom Workplace - Google Chrome"), Some(MeetingApp::ZoomWeb));
         assert_eq!(classify_browser_title("REUNI\u{00d3}N DE ZOOM"), Some(MeetingApp::ZoomWeb));
+        // Portada de la app web de Zoom: no es llamada.
+        assert_eq!(classify_browser_title("Zoom Workplace - Google Chrome"), None);
+    }
+
+    #[test]
+    fn browser_exes() {
+        for (exe, b) in [
+            ("chrome.exe", Browser::Chrome),
+            ("msedge.exe", Browser::Edge),
+            ("opera.exe", Browser::Opera),
+            ("brave.exe", Browser::Brave),
+            ("vivaldi.exe", Browser::Vivaldi),
+            ("Arc.exe", Browser::Arc),
+            ("FIREFOX.EXE", Browser::Firefox),
+        ] {
+            assert_eq!(classify_browser_exe(exe), Some(b), "{exe}");
+        }
+        assert_eq!(
+            classify_browser_exe(r"C:\Users\jagv1\AppData\Local\Programs\Opera GX\opera.exe"),
+            Some(Browser::Opera)
+        );
+        for exe in ["launcher.exe", "Code.exe", "notepad.exe", "zoom.exe", "chrome.exe.bak", ""] {
+            assert_eq!(classify_browser_exe(exe), None, "{exe}");
+        }
     }
 
     #[test]
@@ -291,5 +429,6 @@ mod tests {
         assert_eq!(classify_browser_title("meet the team - Google Docs - Google Chrome"), None);
         assert_eq!(classify_browser_title(""), None);
         assert_eq!(classify_browser_title("YouTube - Google Chrome"), None);
+        assert_eq!(classify_browser_title("Meeting notes: Q3 - Google Docs - Google Chrome"), None);
     }
 }
