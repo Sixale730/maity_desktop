@@ -12,7 +12,8 @@
 // vida del motor STT (`engine.rs`: ensure_stt_warm_parakeet + BatchSttLease).
 //
 // En F1 el único entrypoint es el comando dev `batch_transcribe_folder`
-// (instrumento de WER/RTF); la cola persistente y el planificador híbrido con
+// (instrumento de WER/RTF); `remote_config` (0.2.64) trae el tuning con
+// defaults compilados y caché local; la cola persistente y el planificador híbrido con
 // `pressure_level()` llegan en F2.
 
 pub mod chunker;
@@ -20,6 +21,7 @@ pub mod decoder;
 pub mod energy_gate;
 pub mod planner;
 pub mod presence;
+pub mod remote_config;
 pub mod transcriber;
 pub mod writer;
 
