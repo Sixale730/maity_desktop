@@ -8,7 +8,7 @@ const listenMock = vi.fn(async (event: string, handler: EventHandler) => {
   handlers.set(event, handler);
   return () => handlers.delete(event);
 });
-const invokeMock = vi.fn(async () => undefined);
+const invokeMock = vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => undefined);
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (event: string, handler: EventHandler) => listenMock(event, handler),
