@@ -772,7 +772,7 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
                         emit_status(app, &job.folder_path, None, "pending", Some("manual"), Some(label));
                     }
                 }
-                emit_deferred_latched(app, reason, inputs.pressure).await;
+                emit_deferred_latched(app, reason, &inputs).await;
                 let actions = defer_actions(reason, inputs.drain, inputs.model_loaded);
                 if actions.clear_drain {
                     // Critical o espera al arrancar/reanudar en pleno drain:
@@ -801,6 +801,7 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
         // el intento 1 (un fallo posterior pisa `last_error`).
         let recovered = job.last_error.as_deref() == Some("crash_recovery");
         emit_status(app, &job.folder_path, None, "processing", Some(&job.trigger_kind), None);
+        emit_batch_job_started(app, &job, &inputs, path).await;
 
         info!(
             "[batch-planner] job {} ({}, intento {}): {}",
@@ -1127,6 +1128,55 @@ fn emit_status_with_reason<R: Runtime>(
     );
 }
 
+/// Nombre estable del modo efectivo para telemetría.
+fn mode_str(m: BatchMode) -> &'static str {
+    match m {
+        BatchMode::Normal => "normal",
+        BatchMode::AwayOnly => "away_only",
+        BatchMode::Off => "off",
+    }
+}
+
+/// `stt.batch_job_started`: una fila al reclamar el job. Iniciados − terminados
+/// = jobs que murieron a mitad (crash, cierre de la app).
+async fn emit_batch_job_started<R: Runtime>(
+    app: &AppHandle<R>,
+    job: &crate::database::models::BatchQueueJob,
+    inputs: &GateInputs,
+    path: &str,
+) {
+    let tier = crate::audio::hardware_detector::HardwareProfile::detect().performance_tier.as_str();
+    let vad = match inputs.tuning.vad {
+        remote_config::VadKind::Silero => "silero",
+        remote_config::VadKind::Energy => "energy",
+    };
+    let payload = serde_json::json!({
+        "trigger": job.trigger_kind,
+        "gate": path,
+        "attempts": job.attempts + 1,
+        "queue_pending": queue_stats_snapshot().map(|s| s.pending),
+        "sys_avail_mb": inputs.sys_avail_mb,
+        "memory_gb": inputs.memory_gb,
+        "tier": tier,
+        "since_start_s": inputs.since_start.as_secs(),
+        "since_resume_s": inputs.since_resume.map(|d| d.as_secs()),
+        "mem_sample_age_s": inputs.sample_age_s,
+        "vad": vad,
+        "encoder_threads": inputs.tuning.encoder_threads,
+        "mode": mode_str(effective_mode(inputs)),
+    });
+    crate::logging::telemetry::emit::emit_event(
+        app,
+        crate::logging::telemetry::context::process_session_id(),
+        crate::logging::telemetry::catalog::STT_BATCH_JOB_STARTED,
+        payload,
+        Some(TelemetryStatus::Ok),
+        None,
+        None,
+    )
+    .await;
+}
+
 async fn emit_batch_job<R: Runtime>(
     app: &AppHandle<R>,
     trigger: &str,
@@ -1152,6 +1202,14 @@ async fn emit_batch_job<R: Runtime>(
             "rtf": m.rtf,
             "words": m.words,
             "segments": m.segments,
+            "load_ms": m.load_ms,
+            "min_sys_avail_mb": m.min_sys_avail_mb,
+            "proc_cpu_ms": m.proc_cpu_ms,
+            "proc_cpu_pct_avg": m.proc_cpu_pct_avg,
+            "encoder_threads": m.encoder_threads,
+            "small_threads": m.small_threads,
+            "spinning": m.spinning,
+            "vad": m.vad,
         }),
         None => serde_json::json!({
             "trigger": trigger,
@@ -1162,6 +1220,12 @@ async fn emit_batch_job<R: Runtime>(
         }),
     };
     if let Some(obj) = payload.as_object_mut() {
+        // Contexto de hardware en TODA fila terminal (también sin métricas):
+        // permite cruzar capacidad por RAM/tier sin unir con device.profile.
+        let hw = crate::audio::hardware_detector::HardwareProfile::detect();
+        obj.insert("memory_gb".into(), serde_json::json!(hw.memory_gb));
+        obj.insert("tier".into(), serde_json::json!(hw.performance_tier.as_str()));
+        obj.insert("physical_cores".into(), serde_json::json!(hw.physical_cores));
         for (k, v) in extra {
             obj.insert((*k).to_string(), v.clone());
         }
@@ -1211,8 +1275,9 @@ fn scrub_batch_error(error: &str, folder: &str, home: Option<&str>) -> String {
 async fn emit_deferred_latched<R: Runtime>(
     app: &AppHandle<R>,
     reason: &'static str,
-    level: PressureLevel,
+    inputs: &GateInputs,
 ) {
+    let level = inputs.pressure;
     let should_emit = match DEFER_LATCH.lock() {
         Ok(mut latch) => {
             if *latch == Some(reason) {
@@ -1232,7 +1297,13 @@ async fn emit_deferred_latched<R: Runtime>(
         app,
         crate::logging::telemetry::context::process_session_id(),
         crate::logging::telemetry::catalog::STT_BATCH_DEFERRED,
-        serde_json::json!({ "reason": reason, "level": level.as_str() }),
+        serde_json::json!({
+            "reason": reason,
+            "level": level.as_str(),
+            "sys_avail_mb": inputs.sys_avail_mb,
+            "memory_gb": inputs.memory_gb,
+            "since_resume_s": inputs.since_resume.map(|d| d.as_secs()),
+        }),
         Some(TelemetryStatus::Ok),
         None,
         None,

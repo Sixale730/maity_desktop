@@ -37,6 +37,7 @@ export const TELEMETRY_EVENTS = {
 
   // ── Transcripción por lote (emisor: Rust, audio/transcription/batch/planner.rs) ──
   STT_BATCH_JOB: 'stt.batch_job',
+  STT_BATCH_JOB_STARTED: 'stt.batch_job_started',
   STT_BATCH_DEFERRED: 'stt.batch_deferred',
 
   // ── Auto-update silencioso del canal Store (emisor: Rust, store_update.rs) ──
