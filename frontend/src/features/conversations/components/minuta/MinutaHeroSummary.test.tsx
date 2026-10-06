@@ -1,11 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import { render, cleanup } from '@testing-library/react';
 import { MinutaHeroSummary } from './MinutaHeroSummary';
+import type { MinutaMeta, MinutaTema } from '../../services/conversations.service';
 
-const baseMeta = {
+// Completa los campos requeridos con valores neutros; el test solo asierta titulo.
+const baseMeta: MinutaMeta = {
+  tipo_reunion: '',
+  tipo_secundario: null,
+  categoria_interlocutor: '',
+  hora_inicio: null,
+  hora_fin: null,
+  total_palabras: 0,
+  distribucion_participacion: [],
+  duracion_minutos: 30,
   titulo: 'Reunion de prueba',
   fecha: '2026-05-01',
-  duracion_min: 30,
   participantes: [],
 };
 
@@ -37,9 +46,9 @@ describe('MinutaHeroSummary — render defensivo', () => {
   });
 
   it('renderiza el resumen del primer tema cuando hay datos', () => {
-    const temas = [
-      { nombre: 'Tema A', titulo: 'Tema A', resumen: 'Discusion de A' },
-      { nombre: 'Tema B', titulo: 'Tema B', resumen: 'Discusion de B' },
+    const temas: MinutaTema[] = [
+      { id: 1, nombre: 'Tema A', titulo: 'Tema A', resumen: 'Discusion de A' },
+      { id: 2, nombre: 'Tema B', titulo: 'Tema B', resumen: 'Discusion de B' },
     ];
     const { getByText } = render(<MinutaHeroSummary meta={baseMeta} temas={temas} />);
     expect(getByText('Discusion de A')).toBeInTheDocument();

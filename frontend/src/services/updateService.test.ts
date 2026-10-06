@@ -41,12 +41,18 @@ vi.mock('@/lib/storeChannel', () => ({
 }));
 
 import { check } from '@tauri-apps/plugin-updater';
+import type { Update } from '@tauri-apps/plugin-updater';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { logger } from '@/lib/logger';
 import { fileLogger } from '@/lib/fileLogger';
 import { fetchStoreLatestVersion } from '@/lib/storeChannel';
 import { UpdateService } from './updateService';
+
+// Doble de `Update` (clase de @tauri-apps/plugin-updater): el servicio solo lee estos campos.
+function fakeUpdate(partial: Record<string, unknown>): Update {
+  return partial as unknown as Update;
+}
 
 const checkMock = vi.mocked(check);
 const getVersionMock = vi.mocked(getVersion);
@@ -76,12 +82,12 @@ describe('UpdateService — logging visible y resultados', () => {
   });
 
   it('loguea info al iniciar y al encontrar update disponible', async () => {
-    checkMock.mockResolvedValue({
+    checkMock.mockResolvedValue(fakeUpdate({
       available: true,
       version: '0.2.36',
       date: '2026-05-01',
       body: 'Bug fixes',
-    });
+    }));
 
     const result = await service.checkForUpdates(true);
 
@@ -100,7 +106,7 @@ describe('UpdateService — logging visible y resultados', () => {
   });
 
   it('loguea info cuando NO hay update disponible', async () => {
-    checkMock.mockResolvedValue({ available: false });
+    checkMock.mockResolvedValue(fakeUpdate({ available: false }));
 
     const result = await service.checkForUpdates(true);
 
@@ -139,7 +145,7 @@ describe('UpdateService — logging visible y resultados', () => {
   });
 
   it('NSIS nunca consulta system_config (el canal Store es exclusivo del MSIX)', async () => {
-    checkMock.mockResolvedValue({ available: false });
+    checkMock.mockResolvedValue(fakeUpdate({ available: false }));
 
     await service.checkForUpdates(true);
 
@@ -405,7 +411,7 @@ describe('UpdateService — logging visible y resultados', () => {
 
   it('fail-open: si la detección de package identity falla, el check procede (instalación clásica)', async () => {
     invokeMock.mockRejectedValue(new Error('IPC not ready'));
-    checkMock.mockResolvedValue({ available: false });
+    checkMock.mockResolvedValue(fakeUpdate({ available: false }));
 
     const result = await service.checkForUpdates(true);
 
@@ -415,7 +421,7 @@ describe('UpdateService — logging visible y resultados', () => {
   });
 
   it('loguea info cuando se salta por wasCheckedRecently', async () => {
-    checkMock.mockResolvedValue({ available: false });
+    checkMock.mockResolvedValue(fakeUpdate({ available: false }));
     // Primer check: registra lastCheckTime
     await service.checkForUpdates(true);
     loggerMock.info.mockClear();
