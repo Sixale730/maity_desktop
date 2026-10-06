@@ -166,6 +166,41 @@ Detalle de reglas en `docs/COACH_LLM_ARCHITECTURE.md` § Apéndice "En modo LOTE
 - **Reactivar el streaming**: `LIVE_TRANSCRIPTION_KILL_SWITCH = false` en Rust Y `LIVE_TRANSCRIPTION_DISABLED = false` en TS (el fitness test falla si divergen). Vuelven el select de modo para admins (default `batch`), el switch de guardado y los fallbacks históricos; los tests de la rama streaming siguen vivos con el switch mockeado a `false`.
 - Hallazgos de la auditoría: NO se cierran (#04, #13, #29, #30 quedan sin consumidor mientras el switch esté activo, pero el código streaming sigue existiendo).
 
+## Hotfix 0.2.64 (S3) — garantía de memoria, config remota, Silero, hilos y finalize
+
+Origen: Dingler reportó (2026-10-02) PCs "trabadas" tras 0.2.63. Diagnóstico en `docs/INVESTIGACION_PARAKEET_HANDY_MEETILY.md` §9: en ≤ 8 GB es memoria del cliente (Parakeet pide ~740 MB cargado / 865 al inferir con < 1.4 GB libres casi siempre); en 14–16 GB es CPU (la compuerta de energía marca 4–8× de más y las tres sesiones ONNX giran con espera activa). Spec: `docs/specs/hotfix-0264-lote/`. Commits con tag `(S3)`.
+
+**Decisión 2026-10-05: en ≤ 8 GB, ausencia con aborto (B) sobre piso estricto en todas las ramas (A) y sobre nube (C).** Con piso estricto esas PCs casi nunca transcriben de día ("días después o nunca"); con el aborto el riesgo queda acotado a momentos en que nadie usa la máquina.
+
+**A — Garantía de memoria** (`audio/transcription/batch/planner.rs`)
+- `gate()` (`planner.rs:234`) es política pura sobre `GateInputs` (`:104`) y elige rama `GateBranch` (`:151`): `Away` si `user_away` y modo ≠ off, si no `Drain`, si no `Normal`. `gate_path` (`:668`) devuelve el nombre. Antes la rama de ausencia cargaba el modelo sin ningún piso.
+- Piso único para TODAS las RAM: frío `avail ≥ footprint_mb + floor_mb` (900 + 512 = 1412), con el modelo residente `avail ≥ floor_mb` (512). Reemplaza `BATCH_HEADROOM_MB = 1800` / `BATCH_HEADROOM_WARM_MB = 400` (el pico de 1.3 GB no apareció al medir). `Away` exige `avail ≥ away_floor_mb` (900) con presión < `Critical`. Los manuales siguen el piso de su rama.
+- `Critical` difiere en toda rama; `Elevated` solo en `Normal`. **Invariante tabulado: el drenaje solo relaja, nunca endurece** (`drain=true` no puede diferir lo que `drain=false` dejaba pasar). La CPU efectiva descuenta la de Maity (`cpu_pct − proc_cpu_pct / cpu_cores`) y difiere también en drenaje.
+- RAM < 12 GB (`low_ram_gb`) y job no manual: espera de 10 min tras arrancar y tras reanudar (`startup_wait`; `lifecycle.rs:576` `since_last_resume`), y sin muestra de memoria o muestra vieja ⇒ `no_sample` / `stale_sample` (fail-closed). En ≥ 12 GB la ausencia de dato sigue siendo fail-open.
+- Diferir descarga el modelo (`defer_actions`, `planner.rs:290`; `unload_stt(app, "batch_deferred")` en `:788`); el drenaje se apaga por `pressure` o `startup_wait`. Antes un `Defer` dejaba el modelo cargado toda la jornada.
+- **Aborto por regreso**: en la rama `Away`, `transcriber.rs::should_abort` (`:92`, llamado entre chunks en `:404`) devuelve `BatchError::Aborted("user_returned")`; el planner hace `requeue` (`batch_queue.rs:252`, sin gastar intento), `emit_status(pending)` y `unload_stt(app, "batch_aborted")` (`planner.rs:858`). `Normal`/`Drain` nunca abortan.
+- Recuperación al arranque ANTES de dormir `STARTUP_DELAY` (`planner.rs:440`; `:499` `reset_processing_counting`, `batch_queue.rs:229`): el reset ahora CUENTA intento (un job que tumba la app ya no se repite eternamente ni bloquea la actualización de la Store, `store_update.rs:122`). Manuales primero (`batch_queue.rs:118`).
+- Presencia: `is_away(.., recording_active)` (`presence.rs:65`): grabación activa sin dato de voz NO es ausencia.
+- Segmentos de jornada < 30 s se descartan sin cargar el modelo (`short_segment_discard`, `planner.rs:316`); tope de `max_jobs_per_pass` (2) fuera del drenaje (`should_stop_pass`, `:309`).
+
+**B — Config remota** (`batch/remote_config.rs`)
+- La garantía viene COMPILADA (defaults = reglas de A) y `system_config['desktop_batch_tuning']` solo la afina: lectura por PostgREST con `Accept-Profile: maity` (`remote_config.rs:472`), caché en `batch_tuning.json`, refresco cada 60 min (`planner.rs:413`). **Un fallo de red nunca devuelve a defaults si hubo un valor previo** (`resolve_after_fetch`, `:383`).
+- El modo por persona NO va en `system_config` (su RLS es `USING (TRUE)` para `authenticated`): va por el RPC `public.get_desktop_batch_mode`, que tolera 404 (`parse_person_mode`, `:421`). La migración del RPC vive en el repo web (issue manual); si no llega, entra en 0.2.65.
+
+**C — Telemetría**: `stt.batch_job_started`, campos nuevos en `stt.batch_job` / `stt.batch_deferred`, `physical_cores` en `device.profile`, `batch_queue` en ambos latidos desde el snapshot del planner (no se consulta SQLite desde el latido; `logging/commands.rs:386`) y tier real en el latido nativo. Queries de atraso y de capacidad en `docs/TELEMETRIA.md`.
+
+**D — CPU**
+- Encoder Parakeet sobre núcleos físicos, sesiones chicas a 1 hilo y espera activa apagada, SOLO Parakeet (`onnx_providers.rs:187` `SessionTuning`, `:217` `build_session_with`; `parakeet_engine/model.rs:59` `parakeet_session_tuning`). Moonshine y Canary siguen por `build_session` legacy. Vive en `init_session`, así que el reciclado lo hereda. Medido: −47 % de CPU, tokens idénticos (`docs/BENCHMARKS_STT.md`).
+- **Silero en el lote** (`batch/silero_gate.rs:172` `SileroGate`, detrás del trait `VoiceGate`, `energy_gate.rs:82`), default `vad: silero`, `EnergyGate` como respaldo (`energy_fallback`). Cambia qué se transcribe: **medir con `/stt-bench` y registrar en `docs/BENCHMARKS_STT.md` antes de cambiar el detector** (CM-1: `voiced_secs(silero) ≤ 0.5 × energy` y ≥ 97 % de palabras retenidas; si falla, el default pasa a `energy`).
+- Prioridad: el hilo que infiere baja a `THREAD_PRIORITY_LOWEST` con la persona presente, por guard RAII (`batch/thread_priority.rs`, `chunk_priority` `:37`); ffmpeg del lote en `BELOW_NORMAL` (`decoder.rs:128`). **Prohibido `PROCESS_MODE_BACKGROUND_BEGIN` / `THREAD_MODE_BACKGROUND_BEGIN`** (recortan el working set) y bajar la clase del proceso principal (arrastra captura y UI).
+
+**E — Finalize** (`scheduled_recording/service.rs`)
+- `SegmentOutcome::Failed(FailReason)` (`:1657`, `:1672`) con `is_retryable()` (`:1716`); `finalize_disposition` (`planner.rs:1051`) decide reintento / permanente / descarte por falta de voz / requeue. Una grabación MANUAL con 0 segmentos es `discarded` (`no_speech`) con el audio CONSERVADO (antes se reintentaba 5 veces re-transcribiendo lo mismo: los 17 de 19 `finalize_failed` manuales de 0.2.63).
+- No se re-transcribe si `transcripts.json` ya existe tras un `finalize_failed` (`can_reuse_transcript`, `planner.rs:1069`); dueño del job ≠ usuario actual ⇒ `requeue` sin intento (`OwnerMismatch`, nunca guardar con otro usuario).
+- `OnnxSessionLifecycle::reset()` (`onnx_lifecycle.rs:195`) se llama al cargar el modelo (`parakeet_engine.rs:518`): un job por hora ya no acumula hacia los 2700 y recicla recién cargado.
+
+**Sin migraciones SQLite**: las marcas (`interrupted`, `user_returned`, `owner_mismatch`, `finalize_failed:<reason>`) van en `last_error`.
+
 ---
 
 ## Riesgos
