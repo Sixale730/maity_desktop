@@ -105,6 +105,10 @@ export const TauriEvent = {
   MEETING_DETECTED: 'meeting-detected',
   START_RECORDING_FROM_DETECTOR: 'start-recording-from-detector',
 
+  // ── Burbuja de reunión (meeting_bubble/, mic en uso) ──────────────────────
+  // Solo Rust → coach-float (emit_to). Payload: MeetingBubbleState.
+  MEETING_BUBBLE_STATE: 'meeting-bubble-state',
+
   // ── Grabación programada (scheduler) ──────────────────────────────────────
   SCHEDULED_RECORDING_STATUS: 'scheduled-recording-status',
   SCHEDULED_RECORDING_SKIPPED: 'scheduled-recording-skipped',
@@ -191,6 +195,29 @@ export interface BatchTranscriptionStatusPayload {
   folderPath: string
   status: BatchTranscriptionStatus
   trigger?: BatchTranscriptionTrigger | null
+}
+
+/** Fase de la burbuja de reunión (espejo de `meeting_bubble::tracker::BubblePhase`). */
+export type MeetingBubblePhase =
+  | 'idle'
+  | 'detected'
+  | 'recording_confirm'
+  | 'ending'
+
+/**
+ * Payload de `TauriEvent.MEETING_BUBBLE_STATE` y respuesta de
+ * `meeting_bubble_get_state` (espejo de `meeting_bubble::tracker::BubbleState`).
+ *
+ * `endsAtMs` es epoch en ms (reloj de pared): plazo del aviso `detected`
+ * (30 s), de `recording_confirm` (3 s) o de la cuenta regresiva de `ending`
+ * (60 s). `seq` sube en cada cambio de estado.
+ */
+export interface MeetingBubbleState {
+  phase: MeetingBubblePhase
+  app: string | null
+  source: 'desktop' | 'browser' | null
+  endsAtMs: number | null
+  seq: number
 }
 
 /** Acción de remediación sugerida por Rust para un error de dispositivo. */
