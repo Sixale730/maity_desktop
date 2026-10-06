@@ -1854,6 +1854,8 @@ pub fn run() {
             coach::commands::device_picker_select,
             coach::commands::coach_float_stop_recording,
             coach::commands::coach_float_set_size,
+            // Layout del coach-float por ancla abajo-centro: bar | drawer | meeting (burbuja de reunión)
+            coach::commands::coach_float_set_layout,
             // Recording widget (mini ventana always-on-top con controles de grabación)
             audio::recording_widget::open_recording_widget,
             audio::recording_widget::close_recording_widget,
