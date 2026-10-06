@@ -1388,10 +1388,10 @@ async fn close_scheduled<R: Runtime>(
 
     // 3. Guardado LOCAL headless + outbox cloud (mismo camino que la rotación).
     let outcome = match folder.as_deref() {
-        Some(f) => finalize_segment_native(app, f, &closing_name, owned_since, "close", true, false).await,
+        Some(f) => finalize_segment_native(app, f, &closing_name, owned_since, "close", true, false, None).await,
         None => {
             warn!("[scheduled] cierre: sin folder del segmento; no se guarda a DB");
-            SegmentOutcome::Failed
+            SegmentOutcome::Failed(FailReason::ReadError)
         }
     };
 
@@ -1426,7 +1426,7 @@ async fn close_scheduled<R: Runtime>(
                 warn!("[scheduled] no se pudo emitir scheduled-jornada-closed: {}", e);
             }
         }
-        SegmentOutcome::Failed => {
+        SegmentOutcome::Failed(_) => {
             error!(
                 "[scheduled] cierre sin persistencia headless; fallback a webview (si está vivo)"
             );
@@ -1510,10 +1510,10 @@ async fn rotate_scheduled<R: Runtime>(
     } else {
     // 3. Guardado LOCAL headless del segmento cerrado (no depende del buffer del frontend).
     let outcome = match folder.as_deref() {
-        Some(f) => finalize_segment_native(app, f, &closing_name, owned_since, "rotation", true, false).await,
+        Some(f) => finalize_segment_native(app, f, &closing_name, owned_since, "rotation", true, false, None).await,
         None => {
             warn!("[scheduled] rotación: sin folder del segmento; no se guarda a DB");
-            SegmentOutcome::Failed
+            SegmentOutcome::Failed(FailReason::ReadError)
         }
     };
 
@@ -1528,7 +1528,7 @@ async fn rotate_scheduled<R: Runtime>(
     let (meeting_id, discarded) = match &outcome {
         SegmentOutcome::Saved(mid) => (Some(mid.clone()), false),
         SegmentOutcome::Discarded => (None, true),
-        SegmentOutcome::Failed => (None, false),
+        SegmentOutcome::Failed(_) => (None, false),
     };
     if let Err(e) = app.emit(
         events::SCHEDULED_SEGMENT_ROTATED,
@@ -1640,8 +1640,9 @@ fn count_segment_words(raws: &[RawTranscriptSegment]) -> usize {
 /// - `Saved(meeting_id)`: se creó la reunión local y se encoló la sync cloud.
 /// - `Discarded`: decisión DELIBERADA (por debajo de `MIN_SEGMENT_WORDS`). El segmento no debe
 ///   revivir por ningún camino.
-/// - `Failed`: fallo real (I/O, parseo, sin usuario, error de DB). Conserva el fallback al
-///   guardado legacy del webview, que es la red de seguridad histórica.
+/// - `Failed(reason)`: fallo real (I/O, parseo, sin usuario, error de DB, dueño distinto). Conserva
+///   el fallback al guardado legacy del webview, que es la red de seguridad histórica. El motivo
+///   (`FailReason`) lo usa el planner de lote para no reintentar lo determinístico.
 ///
 /// **Por qué no basta `Option<String>`** (que es lo que devolvía antes, con `None` = "falló"):
 /// un descarte deliberado señalizado como `None` revivía por partida DOBLE. (1) `close_scheduled`
@@ -1653,7 +1654,76 @@ fn count_segment_words(raws: &[RawTranscriptSegment]) -> usize {
 pub(crate) enum SegmentOutcome {
     Saved(String),
     Discarded,
-    Failed,
+    Failed(FailReason),
+}
+
+/// Motivo de un `SegmentOutcome::Failed` (hotfix 0.2.64, E1). Antes `Failed` no decía POR QUÉ y
+/// el planner de lote reintentaba 5 veces re-transcribiendo el mismo audio aunque el fallo fuera
+/// determinístico (hipótesis principal de los 17 de 19 manuales `finalize_failed` de 0.2.63): una
+/// manual con 0 segmentos no puede dar otro resultado por mucho que se repita.
+///
+/// - Reintentables (`is_retryable() == true`): el siguiente intento puede salir distinto —
+///   `ReadError` (I/O), `DbError`, `NoAppState` (arranque), `NoUser` (sesión aún no lista).
+/// - Determinísticos: `InvalidJson`, `NoSegmentsKey`, `EmptyTranscript`, `InvalidSegments` —
+///   el mismo `transcripts.json` da el mismo resultado.
+/// - `OwnerMismatch`: el job es de otra cuenta que la logueada; NO es reintentable como fallo
+///   (no debe quemar intentos): el planner lo devuelve a `pending` (requeue) sin guardar nada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailReason {
+    ReadError,
+    InvalidJson,
+    NoSegmentsKey,
+    EmptyTranscript,
+    InvalidSegments,
+    NoAppState,
+    NoUser,
+    OwnerMismatch,
+    DbError,
+}
+
+impl FailReason {
+    /// Todas las variantes (tablas de tests y de disposición).
+    #[cfg(test)]
+    pub(crate) const ALL: [FailReason; 9] = [
+        FailReason::ReadError,
+        FailReason::InvalidJson,
+        FailReason::NoSegmentsKey,
+        FailReason::EmptyTranscript,
+        FailReason::InvalidSegments,
+        FailReason::NoAppState,
+        FailReason::NoUser,
+        FailReason::OwnerMismatch,
+        FailReason::DbError,
+    ];
+
+    /// snake_case estable: viaja en `last_error` (`finalize_failed:<reason>`) y en la columna
+    /// `error` de `stt.batch_job`. No renombrar sin migrar las queries de telemetría.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FailReason::ReadError => "read_error",
+            FailReason::InvalidJson => "invalid_json",
+            FailReason::NoSegmentsKey => "no_segments_key",
+            FailReason::EmptyTranscript => "empty_transcript",
+            FailReason::InvalidSegments => "invalid_segments",
+            FailReason::NoAppState => "no_app_state",
+            FailReason::NoUser => "no_user",
+            FailReason::OwnerMismatch => "owner_mismatch",
+            FailReason::DbError => "db_error",
+        }
+    }
+
+    /// `true` si repetir el finalize puede dar otro resultado (ver doc del enum).
+    pub(crate) fn is_retryable(self) -> bool {
+        match self {
+            FailReason::ReadError | FailReason::DbError | FailReason::NoAppState | FailReason::NoUser => true,
+            FailReason::InvalidJson
+            | FailReason::NoSegmentsKey
+            | FailReason::EmptyTranscript
+            | FailReason::InvalidSegments => false,
+            // Lo maneja el planner como requeue (sin intento), nunca como reintento.
+            FailReason::OwnerMismatch => false,
+        }
+    }
 }
 
 /// Guarda a SQLite el segmento recién cerrado leyendo su `transcripts.json` Y encola los 3 jobs
@@ -1675,6 +1745,10 @@ pub(crate) enum SegmentOutcome {
 /// (paridad con el flujo streaming, donde el guardado manual no tiene umbral).
 /// El planner de lote invoca esta función con el flag según `trigger_kind`.
 /// `empty_is_discard`: SOLO el planner de lote lo pasa en `true` (ver el chequeo de 0 segmentos).
+/// `expected_owner` (0.2.64, E1): el planner pasa el `user_id` dueño del job; si no coincide con
+/// el usuario logueado se devuelve `Failed(OwnerMismatch)` ANTES de tocar SQLite (nunca se guarda
+/// la grabación de una cuenta en otra). El scheduler pasa `None` (el segmento es de la sesión viva).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_segment_native<R: Runtime>(
     app: &AppHandle<R>,
     folder_path: &str,
@@ -1683,13 +1757,31 @@ pub(crate) async fn finalize_segment_native<R: Runtime>(
     trigger: &'static str,
     enforce_min_words: bool,
     empty_is_discard: bool,
+    expected_owner: Option<&str>,
 ) -> SegmentOutcome {
+    // Dueño esperado (planner de lote): se verifica ANTES de leer nada, para que un job de otra
+    // cuenta tampoco termine `Discarded` (el descarte por umbral borra su audio) ni marcado como
+    // fallo determinístico. Se re-chequea justo antes de `save_transcript` (abajo).
+    if expected_owner.is_some() {
+        let current = match app.try_state::<crate::state::AppState>() {
+            Some(state) => state.current_user_id().await,
+            None => {
+                warn!("[scheduled] AppState no inicializado; no se guarda el segmento");
+                return SegmentOutcome::Failed(FailReason::NoAppState);
+            }
+        };
+        if let Err(reason) = owner_check(expected_owner, current.as_deref()) {
+            warn!("[scheduled] finalize sin la cuenta dueña del job ({}); no se toca nada", reason.as_str());
+            return SegmentOutcome::Failed(reason);
+        }
+    }
+
     let json_path = std::path::Path::new(folder_path).join("transcripts.json");
     let content = match tokio::fs::read_to_string(&json_path).await {
         Ok(c) => c,
         Err(e) => {
             warn!("[scheduled] no se pudo leer {}: {}", json_path.display(), e);
-            return SegmentOutcome::Failed;
+            return SegmentOutcome::Failed(FailReason::ReadError);
         }
     };
 
@@ -1697,12 +1789,12 @@ pub(crate) async fn finalize_segment_native<R: Runtime>(
         Ok(v) => v,
         Err(e) => {
             warn!("[scheduled] transcripts.json inválido; segmento queda local-only: {}", e);
-            return SegmentOutcome::Failed;
+            return SegmentOutcome::Failed(FailReason::InvalidJson);
         }
     };
     let Some(raw_segments) = parsed.get("segments").and_then(|v| v.as_array()) else {
         warn!("[scheduled] transcripts.json sin clave 'segments'; segmento queda local-only");
-        return SegmentOutcome::Failed;
+        return SegmentOutcome::Failed(FailReason::NoSegmentsKey);
     };
     // 0 transcripts sigue siendo `Failed` A PROPÓSITO, no `Discarded`: el archivo puede estar
     // vacío porque falló la escritura a disco mientras el buffer de React sí tiene contenido, y
@@ -1718,7 +1810,7 @@ pub(crate) async fn finalize_segment_native<R: Runtime>(
     let empty_is_discard = empty_is_discard && enforce_min_words;
     if raw_segments.is_empty() && !empty_is_discard {
         info!("[scheduled] segmento sin transcripts; no se guarda a DB");
-        return SegmentOutcome::Failed;
+        return SegmentOutcome::Failed(FailReason::EmptyTranscript);
     }
 
     // Deserializar UNA vez al shape completo del saver. Los dos consumidores downstream
@@ -1745,7 +1837,7 @@ pub(crate) async fn finalize_segment_native<R: Runtime>(
 
     if raws.is_empty() && total_raw > 0 {
         warn!("[scheduled] segmento con transcripts inválidos; no se guarda a DB");
-        return SegmentOutcome::Failed;
+        return SegmentOutcome::Failed(FailReason::InvalidSegments);
     }
 
     // Umbral de contenido: el ÚNICO camino que produce `Discarded`. Va aquí, antes de tocar
@@ -1830,15 +1922,21 @@ pub(crate) async fn finalize_segment_native<R: Runtime>(
             Some(s) => s,
             None => {
                 warn!("[scheduled] AppState no inicializado; no se guarda el segmento");
-                return SegmentOutcome::Failed;
+                return SegmentOutcome::Failed(FailReason::NoAppState);
             }
         };
         let Some(user_id) = state.current_user_id().await else {
             // Sin usuario => no se guarda (privacidad). Antes era un `?` silencioso: la
             // auditoria jul-2026 encontro 2 de 5 rotaciones sin rastro de por que no guardaron.
             warn!("[scheduled] sin usuario logueado; segmento queda local-only (audio en disco, sin SQLite)");
-            return SegmentOutcome::Failed;
+            return SegmentOutcome::Failed(FailReason::NoUser);
         };
+        // Re-chequeo del dueño justo antes de tocar SQLite: la cuenta pudo cambiar entre el
+        // chequeo de entrada y este punto. Nunca se guarda con el usuario actual si difiere.
+        if let Err(reason) = owner_check(expected_owner, Some(&user_id)) {
+            warn!("[scheduled] el dueño del segmento no es la cuenta logueada; no se guarda");
+            return SegmentOutcome::Failed(reason);
+        }
         (user_id, state.db_manager.pool().clone()) // SqlitePool es Arc: clonar es barato
     };
 
@@ -1893,8 +1991,20 @@ pub(crate) async fn finalize_segment_native<R: Runtime>(
         }
         Err(e) => {
             error!("[scheduled] fallo al guardar segmento a DB: {}", e);
-            SegmentOutcome::Failed
+            SegmentOutcome::Failed(FailReason::DbError)
         }
+    }
+}
+
+/// Pura. ¿El job puede finalizarse con la cuenta logueada? `expected == None` (scheduler: el
+/// segmento es de la sesión viva) siempre pasa. Con dueño esperado: sin usuario ⇒ `NoUser`
+/// (reintentable: la sesión puede no estar lista aún); distinto ⇒ `OwnerMismatch`.
+fn owner_check(expected: Option<&str>, current: Option<&str>) -> Result<(), FailReason> {
+    match (expected, current) {
+        (None, _) => Ok(()),
+        (Some(_), None) => Err(FailReason::NoUser),
+        (Some(o), Some(c)) if o != c => Err(FailReason::OwnerMismatch),
+        (Some(_), Some(_)) => Ok(()),
     }
 }
 
@@ -2381,6 +2491,54 @@ mod segment_mode_tests {
             segment_is_batch(None, prefs.effective_mode()),
             crate::audio::recording_preferences::LIVE_TRANSCRIPTION_KILL_SWITCH
         );
+    }
+}
+
+#[cfg(test)]
+mod fail_reason_tests {
+    //! `FailReason` (hotfix 0.2.64, E1): el planner decide reintentar, fallar permanente,
+    //! descartar o devolver a `pending` según el motivo. La tabla fija esa política.
+    use super::*;
+
+    #[test]
+    fn fail_reason_tabla() {
+        // (motivo, as_str, reintentable)
+        let tabla: [(FailReason, &str, bool); 9] = [
+            (FailReason::ReadError, "read_error", true),
+            (FailReason::InvalidJson, "invalid_json", false),
+            (FailReason::NoSegmentsKey, "no_segments_key", false),
+            (FailReason::EmptyTranscript, "empty_transcript", false),
+            (FailReason::InvalidSegments, "invalid_segments", false),
+            (FailReason::NoAppState, "no_app_state", true),
+            (FailReason::NoUser, "no_user", true),
+            (FailReason::OwnerMismatch, "owner_mismatch", false),
+            (FailReason::DbError, "db_error", true),
+        ];
+        for (r, s, retry) in tabla {
+            assert_eq!(r.as_str(), s, "{:?}", r);
+            assert_eq!(r.is_retryable(), retry, "{:?}", r);
+        }
+        // La tabla cubre TODAS las variantes y los nombres no se repiten.
+        assert_eq!(FailReason::ALL.len(), tabla.len());
+        let mut nombres: Vec<&str> = FailReason::ALL.iter().map(|r| r.as_str()).collect();
+        nombres.sort_unstable();
+        nombres.dedup();
+        assert_eq!(nombres.len(), FailReason::ALL.len());
+        // snake_case puro (viaja en `last_error` y en la columna `error`).
+        for r in FailReason::ALL {
+            assert!(r.as_str().chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{:?}", r);
+        }
+    }
+
+    #[test]
+    fn owner_check_tabla() {
+        // Scheduler: sin dueño esperado siempre pasa, haya o no usuario.
+        assert_eq!(owner_check(None, None), Ok(()));
+        assert_eq!(owner_check(None, Some("u1")), Ok(()));
+        // Planner: mismo dueño pasa; otro dueño ⇒ OwnerMismatch; sin sesión ⇒ NoUser.
+        assert_eq!(owner_check(Some("u1"), Some("u1")), Ok(()));
+        assert_eq!(owner_check(Some("u1"), Some("u2")), Err(FailReason::OwnerMismatch));
+        assert_eq!(owner_check(Some("u1"), None), Err(FailReason::NoUser));
     }
 }
 
