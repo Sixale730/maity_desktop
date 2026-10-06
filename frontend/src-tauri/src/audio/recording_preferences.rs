@@ -49,6 +49,16 @@ pub struct RecordingPreferences {
     /// todo campo nuevo de este struct.
     #[serde(default = "default_transcription_mode")]
     pub transcription_mode: String,
+    /// Burbuja de reunión (mic en uso): si `true`, el coach-float se expande al
+    /// detectar que una app de llamadas usa el micrófono y ofrece grabar.
+    /// ON por defecto; un JSON viejo sin el campo toma `true` (aditivo).
+    /// Independiente del kill-switch compilado `MEETING_BUBBLE_KILL_SWITCH`.
+    #[serde(default = "default_meeting_bubble_enabled")]
+    pub meeting_bubble_enabled: bool,
+}
+
+fn default_meeting_bubble_enabled() -> bool {
+    true
 }
 
 /// Kill-switch de la transcripción EN VIVO (2026-09-29, decisión de producto;
@@ -181,6 +191,7 @@ impl Default for RecordingPreferences {
             system_audio_gain: default_system_audio_gain(),
             audio_retention_days: default_audio_retention_days(),
             transcription_mode: default_transcription_mode(),
+            meeting_bubble_enabled: default_meeting_bubble_enabled(),
         }
     }
 }
@@ -612,5 +623,27 @@ mod tests {
         }))
         .expect("prefs mínimas");
         assert_eq!(p.transcription_mode, "batch");
+    }
+
+    /// Aditivo: un JSON viejo sin el campo deserializa a `true`; un `false`
+    /// explícito se conserva.
+    #[test]
+    fn meeting_bubble_enabled_default_true_y_conserva_false() {
+        assert!(RecordingPreferences::default().meeting_bubble_enabled);
+        let viejo: RecordingPreferences = serde_json::from_value(serde_json::json!({
+            "save_folder": "/tmp",
+            "auto_save": true,
+            "file_format": "mp4",
+        }))
+        .expect("prefs viejas sin el campo");
+        assert!(viejo.meeting_bubble_enabled);
+        let apagado: RecordingPreferences = serde_json::from_value(serde_json::json!({
+            "save_folder": "/tmp",
+            "auto_save": true,
+            "file_format": "mp4",
+            "meeting_bubble_enabled": false,
+        }))
+        .expect("prefs con false");
+        assert!(!apagado.meeting_bubble_enabled);
     }
 }
