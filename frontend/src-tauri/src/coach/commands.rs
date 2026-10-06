@@ -2,6 +2,7 @@
 //! estado del motor LLM local (sidecar Built-in AI), y ventana flotante always-on-top.
 
 use crate::coach::evaluator::evaluate_meeting;
+use crate::coach::float_geometry::{self, FloatAnchor, FloatLayout, MonitorArea, MoveGuard, PhysRect};
 use crate::coach::live_feedback::CoachTipUpdate;
 use crate::coach::llama_engine;
 use crate::coach::llm_helper::build_coach_service_with_model;
@@ -13,9 +14,9 @@ use crate::summary::llm_client::{generate_summary, LLMProvider};
 use once_cell::sync::Lazy;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Runtime};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Runtime};
 use tauri_plugin_store::StoreExt;
 use tracing::{info, warn};
 
@@ -33,19 +34,167 @@ const COACH_FLOAT_LABEL: &str = "coach-float";
 // texto de ancho variable en la barra ni bajar este ancho sin recalcular.
 // La altura 76 permite que los window controls no se encimen con el flujo
 // principal.
-const COACH_COMPACT_W: f64 = 352.0;
-const COACH_COMPACT_H: f64 = 76.0;
-// Modo drawer (iter 12): barra superior + panel desplegado abajo.
+//
+// Los valores viven en `coach/float_geometry.rs` (geometría pura, AC-8 de la
+// spec burbuja-reunion); estas constantes son alias para no duplicarlos.
+const COACH_COMPACT_W: f64 = float_geometry::BAR_W;
+// Modo drawer (iter 12): barra superior + panel desplegado ENCIMA de la barra
+// desde la spec burbuja-reunion (la ventana crece hacia arriba, ver ancla).
 // 352×420 = 76 (barra) + 344 (drawer panel). Antes era 336 total (260 panel)
 // pero el tip card quedaba con ~100 px → tips críticos se cortaban en 2 líneas.
 // Ahora el tip card recibe ~184 px = 4-5 líneas legibles.
-const COACH_DRAWER_H: f64 = 420.0;
-// Legacy expanded 320×540 (mantengo por si futuro botón "Vista completa" lo
-// reactiva). El frontend ya no lo usa: el toggle es ahora barra↔drawer.
-const COACH_EXPANDED_W: f64 = 320.0;
-const COACH_EXPANDED_H: f64 = 540.0;
+// (Barra 352×76, drawer 352×420, meeting 440×76: `FloatLayout::logical_size`.)
+//
+// Legacy expanded 320×540 (`float_geometry::EXPANDED_*`, mantengo por si futuro
+// botón "Vista completa" lo reactiva). El frontend ya no lo usa: el toggle es
+// ahora barra↔drawer.
 const COACH_PREFS_FILE: &str = "widget-preferences.json";
 const COACH_PREF_KEY_VISIBLE: &str = "coach_float_visible";
+
+// ─── Ancla del coach-float (spec burbuja-reunion, AC-8) ──────────────────────
+//
+// Toda apertura y todo cambio de tamaño colocan la ventana por su ancla
+// (centro horizontal + borde inferior; por defecto abajo al centro del
+// `work_area` del monitor primario) → el drawer y el layout `meeting` crecen
+// HACIA ARRIBA. Si el usuario arrastra la ventana, el ancla nueva se guarda en
+// `widget-preferences.json` (`coach_float_anchor`, píxeles físicos) con
+// debounce. Los `Moved` que provocamos nosotros (set_position/set_size) no la
+// sobrescriben: `MoveGuard` los descarta durante una ventana de gracia.
+
+static MOVE_GUARD: Lazy<Mutex<MoveGuard>> = Lazy::new(|| Mutex::new(MoveGuard::default()));
+static ANCHOR_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_EPOCH: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
+const ANCHOR_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn monotonic_ms() -> u64 {
+    GEOMETRY_EPOCH.elapsed().as_millis() as u64
+}
+
+fn monitor_area(m: &tauri::Monitor) -> MonitorArea {
+    let pos = m.position();
+    let size = m.size();
+    let work = m.work_area();
+    MonitorArea {
+        bounds: PhysRect { x: pos.x, y: pos.y, w: size.width, h: size.height },
+        work: PhysRect {
+            x: work.position.x,
+            y: work.position.y,
+            w: work.size.width,
+            h: work.size.height,
+        },
+        scale: m.scale_factor(),
+    }
+}
+
+fn load_coach_anchor<R: Runtime>(app: &AppHandle<R>) -> Option<FloatAnchor> {
+    let store = app.store(COACH_PREFS_FILE).ok()?;
+    let value = store.get(float_geometry::ANCHOR_PREF_KEY)?;
+    float_geometry::parse_anchor(&value)
+}
+
+fn save_coach_anchor<R: Runtime>(app: &AppHandle<R>, anchor: FloatAnchor) -> Result<(), String> {
+    let store = app
+        .store(COACH_PREFS_FILE)
+        .map_err(|e| format!("Failed to access widget preferences store: {}", e))?;
+    let value = serde_json::to_value(anchor).map_err(|e| e.to_string())?;
+    store.set(float_geometry::ANCHOR_PREF_KEY, value);
+    store
+        .save()
+        .map_err(|e| format!("Failed to persist coach-float anchor: {}", e))?;
+    Ok(())
+}
+
+/// Redimensiona el coach-float a `logical_size` y lo coloca por su ancla
+/// (guardada si cae en algún monitor; si no, abajo al centro del área de
+/// trabajo del primario), con clamp dentro del área de trabajo. Sin monitores
+/// solo cambia el tamaño.
+fn apply_coach_geometry<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    logical_size: (f64, f64),
+) -> Result<(), String> {
+    let monitors: Vec<MonitorArea> = window
+        .available_monitors()
+        .map(|ms| ms.iter().map(monitor_area).collect())
+        .unwrap_or_default();
+    let primary = window.primary_monitor().ok().flatten().map(|m| monitor_area(&m));
+    let saved = load_coach_anchor(app);
+
+    if let Ok(mut guard) = MOVE_GUARD.lock() {
+        guard.mark_programmatic(monotonic_ms());
+    }
+
+    match float_geometry::resolve_placement(saved, &monitors, primary.as_ref(), logical_size) {
+        Some(p) => {
+            window
+                .set_size(tauri::Size::Physical(PhysicalSize { width: p.w, height: p.h }))
+                .map_err(|e| e.to_string())?;
+            window
+                .set_position(tauri::Position::Physical(PhysicalPosition { x: p.x, y: p.y }))
+                .map_err(|e| e.to_string())?;
+        }
+        None => {
+            window
+                .set_size(tauri::Size::Logical(tauri::LogicalSize {
+                    width: logical_size.0,
+                    height: logical_size.1,
+                }))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Persiste el ancla cuando el USUARIO arrastra el coach-float. Ignora los
+/// `Moved` programáticos (MoveGuard), los de minimizar (Windows manda la
+/// ventana a -32000) y los que dejarían el ancla fuera de todo monitor.
+fn install_anchor_persistence<R: Runtime>(app: &AppHandle<R>, window: &tauri::WebviewWindow<R>) {
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        let tauri::WindowEvent::Moved(pos) = event else {
+            return;
+        };
+        let is_user = MOVE_GUARD
+            .lock()
+            .map(|g| g.is_user_move(monotonic_ms()))
+            .unwrap_or(false);
+        if !is_user {
+            return;
+        }
+        let Some(w) = app_handle.get_webview_window(COACH_FLOAT_LABEL) else {
+            return;
+        };
+        if w.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let Ok(size) = w.outer_size() else {
+            return;
+        };
+        let anchor = float_geometry::anchor_from_outer(pos.x, pos.y, size.width, size.height);
+        let my_gen = ANCHOR_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let app_for_save = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(ANCHOR_SAVE_DEBOUNCE).await;
+            if ANCHOR_SAVE_GEN.load(Ordering::SeqCst) != my_gen {
+                return; // llegó un Moved más reciente
+            }
+            let Some(w) = app_for_save.get_webview_window(COACH_FLOAT_LABEL) else {
+                return;
+            };
+            let monitors: Vec<MonitorArea> = w
+                .available_monitors()
+                .map(|ms| ms.iter().map(monitor_area).collect())
+                .unwrap_or_default();
+            if float_geometry::monitor_for_anchor(anchor, &monitors).is_none() {
+                return;
+            }
+            match save_coach_anchor(&app_for_save, anchor) {
+                Ok(()) => info!("coach-float: ancla arrastrada guardada ({}, {})", anchor.cx, anchor.bottom),
+                Err(e) => warn!("coach-float: no se pudo guardar el ancla: {}", e),
+            }
+        });
+    });
+}
 
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(Client::new);
 
@@ -272,11 +421,12 @@ pub async fn coach_evaluate_meeting<R: Runtime + 'static>(
 
 /// Abre la ventana flotante always-on-top del coach.
 ///
-/// `start_compact`: si `Some(true)` la ventana abre en modo compact (idle —
-/// 320×130, esquina inferior derecha, solo botón Iniciar grabación). Si es
-/// `None` o `Some(false)` abre en modo expanded (320×540, esquina superior
-/// derecha) — el comportamiento original que usa el botón "Coach" manual y
-/// el menú tray.
+/// `start_compact`: si `Some(true)` la ventana abre como barra compacta
+/// (352×76). Si es `None` o `Some(false)` abre en el legacy expanded (alto
+/// 540) — lo que usan el botón "Coach" manual y el menú tray. En los dos casos
+/// se coloca por el ancla (abajo al centro del área de trabajo, o donde la dejó
+/// el último arrastre; ver `apply_coach_geometry`). Variante sin foco para la
+/// burbuja de reunión: `open_floating_coach_without_focus`.
 ///
 /// Al abrirse emite `coach-float-visibility-changed { visible: true }` para
 /// que el FAB de la main window se oculte y `useCoachFloatOpen` se sincronice.
@@ -284,6 +434,23 @@ pub async fn coach_evaluate_meeting<R: Runtime + 'static>(
 pub async fn open_floating_coach<R: Runtime>(
     app: AppHandle<R>,
     start_compact: Option<bool>,
+) -> Result<(), String> {
+    open_floating_coach_impl(app, start_compact.unwrap_or(false), true).await
+}
+
+/// Variante SIN FOCO para la burbuja de reunión (spec burbuja-reunion, AC-8):
+/// abre compacto con `.focused(false)` (Windows lo muestra con
+/// `SW_SHOWNOACTIVATE`) y nunca llama `set_focus()`, para no robarle el foco a
+/// la app de la llamada. Si la ventana ya existe y está visible no hace nada;
+/// si existe oculta, la muestra sin pedir foco. Mismo gate de sesión.
+pub async fn open_floating_coach_without_focus<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    open_floating_coach_impl(app, true, false).await
+}
+
+async fn open_floating_coach_impl<R: Runtime>(
+    app: AppHandle<R>,
+    compact: bool,
+    focus: bool,
 ) -> Result<(), String> {
     // Gate central de sesión: el coach-float solo existe con usuario logueado.
     // Ok silencioso (no Err) para que los callers frontend no muestren toasts
@@ -293,22 +460,20 @@ pub async fn open_floating_coach<R: Runtime>(
         return Ok(());
     }
 
-    let compact = start_compact.unwrap_or(false);
-
     if let Some(w) = app.get_webview_window(COACH_FLOAT_LABEL) {
-        w.show().map_err(|e| e.to_string())?;
-        w.set_focus().map_err(|e| e.to_string())?;
+        if focus {
+            w.show().map_err(|e| e.to_string())?;
+            w.set_focus().map_err(|e| e.to_string())?;
+        } else if !w.is_visible().unwrap_or(true) {
+            w.show().map_err(|e| e.to_string())?;
+        }
         emit_coach_visibility(&app, true);
         return Ok(());
     }
 
     // Tamaño inicial depende del modo. El page.tsx tiene su propio toggle
     // entre compact/expanded — el Rust solo decide cómo arranca la ventana.
-    let (init_w, init_h) = if compact {
-        (COACH_COMPACT_W, COACH_COMPACT_H)
-    } else {
-        (COACH_EXPANDED_W, COACH_EXPANDED_H)
-    };
+    let (init_w, init_h) = float_geometry::initial_open_size(compact);
 
     // §3.1 Ventana translucida (transparent + skip_taskbar=false). El root
     // del flotante usa background rgba(15,16,24,0.92) + backdrop-filter blur
@@ -347,32 +512,20 @@ pub async fn open_floating_coach<R: Runtime>(
     // de que el HTML pinte. Se muestra con .show() después de posicionar,
     // cuando el builder reporta PageLoadEvent::Finished (#23).
     .visible(false)
+    // Burbuja de reunión: sin foco. Como la ventana nace oculta, tao conserva
+    // el marcador "no enfocar" hasta el primer show() → SW_SHOWNOACTIVATE.
+    .focused(focus)
     .on_page_load(move |_w, payload| signal_first_load(&load_tx, payload.event()))
     .build()
     .map_err(|e| format!("Error abriendo ventana flotante: {}", e))?;
 
-    // Auto-posicionar. Compact = esquina inferior derecha (estilo widget de
-    // grabación, fuera del camino del contenido principal). Expanded = esquina
-    // superior derecha (decisión §3.5 original — donde el usuario espera un
-    // asistente persistente al grabar).
-    if let Ok(Some(monitor)) = window.primary_monitor() {
-        let scale = monitor.scale_factor();
-        let size = monitor.size();
-        let mon_w = size.width as f64 / scale;
-        let mon_h = size.height as f64 / scale;
-        let (target_x, target_y) = if compact {
-            let x = (mon_w - init_w - 80.0).max(0.0);
-            let y = (mon_h - init_h - 110.0).max(0.0);
-            (x, y)
-        } else {
-            let x = (mon_w - init_w - 32.0).max(0.0);
-            let y = 80.0_f64.min((mon_h - init_h - 32.0).max(0.0));
-            (x, y)
-        };
-        if let Err(e) = window.set_position(LogicalPosition::new(target_x, target_y)) {
-            warn!("No se pudo posicionar la ventana flotante: {}", e);
-        }
+    // Auto-posicionar por el ancla (AC-8): abajo al centro del ÁREA DE TRABAJO
+    // del primario (antes: esquina inferior derecha del monitor completo, que
+    // ignoraba la barra de tareas), o el ancla que dejó el último arrastre.
+    if let Err(e) = apply_coach_geometry(&app, &window, (init_w, init_h)) {
+        warn!("No se pudo posicionar la ventana flotante: {}", e);
     }
+    install_anchor_persistence(&app, &window);
 
     // Esperar el primer paint real (page-load Finished, o 2 s de fallback)
     // en vez del sleep(180) de iter 10: con el root layout aux propio (#23)
@@ -381,7 +534,7 @@ pub async fn open_floating_coach<R: Runtime>(
     let _ = window.show();
 
     emit_coach_visibility(&app, true);
-    info!("✅ Floating coach window opened (compact={})", compact);
+    info!("✅ Floating coach window opened (compact={}, focus={})", compact, focus);
     Ok(())
 }
 
@@ -734,19 +887,40 @@ pub async fn open_coach_on_login<R: Runtime>(app: AppHandle<R>) {
 /// abría a 320×540 (dashboard completo distinto). Ahora el dashboard separado
 /// quedó out-of-scope V12. Si algún caller antiguo manda `expanded: true`,
 /// recibirá `drawer: true` por el rename del campo serde.
+///
+/// Desde la spec burbuja-reunion es una envoltura compatible de
+/// `coach_float_set_layout` (`drawer` → `"drawer"`, si no `"bar"`): el
+/// tamaño cambia conservando el ancla, así que el drawer crece HACIA ARRIBA.
 #[tauri::command]
 pub async fn coach_float_set_size<R: Runtime>(
     app: AppHandle<R>,
     drawer: bool,
 ) -> Result<(), String> {
+    set_coach_layout(&app, FloatLayout::from_drawer(drawer))
+}
+
+/// Cambia el layout del coach-float (spec burbuja-reunion, AC-8):
+/// - `"bar"` → barra sola 352×76.
+/// - `"drawer"` → barra + drawer 352×420.
+/// - `"meeting"` → burbuja de reunión 440×76 (texto de ancho variable; la
+///   barra de 352 no lo admite, ver la regla de `COACH_COMPACT_W`).
+///
+/// Coloca la ventana por su ancla (centro horizontal + borde inferior), con
+/// clamp en el área de trabajo: crecer es hacia arriba. Desde JS no hay
+/// permiso ACL para `setSize`/`setPosition`; todo pasa por aquí.
+#[tauri::command]
+pub async fn coach_float_set_layout<R: Runtime>(
+    app: AppHandle<R>,
+    layout: String,
+) -> Result<(), String> {
+    let parsed = FloatLayout::parse(&layout)
+        .ok_or_else(|| format!("Layout de coach-float desconocido: {}", layout))?;
+    set_coach_layout(&app, parsed)
+}
+
+fn set_coach_layout<R: Runtime>(app: &AppHandle<R>, layout: FloatLayout) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(COACH_FLOAT_LABEL) {
-        let (width, height) = if drawer {
-            (COACH_COMPACT_W, COACH_DRAWER_H)
-        } else {
-            (COACH_COMPACT_W, COACH_COMPACT_H)
-        };
-        w.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }))
-            .map_err(|e| e.to_string())?;
+        apply_coach_geometry(app, &w, layout.logical_size())?;
     }
     Ok(())
 }
@@ -768,11 +942,10 @@ pub async fn floating_toggle_compact<R: Runtime>(app: AppHandle<R>) -> Result<()
         } else {
             (320.0, 480.0)
         };
-        w.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: new_w,
-            height: new_h,
-        }))
-        .map_err(|e| e.to_string())?;
+        // Legacy sin callers en el frontend. Igual respeta el ancla (AC-8:
+        // todo cambio de tamaño crece hacia arriba); el ancho real nunca baja
+        // de `min_inner_size` (= COACH_COMPACT_W), así que se centra con ése.
+        apply_coach_geometry(&app, &w, (new_w.max(COACH_COMPACT_W), new_h))?;
     }
     Ok(())
 }

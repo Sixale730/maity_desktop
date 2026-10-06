@@ -4,6 +4,7 @@ pub mod breaker;
 pub mod commands;
 pub mod context;
 pub mod evaluator;
+pub mod float_geometry;
 pub mod live_feedback;
 pub mod llama_engine;
 pub mod llm_helper;
@@ -19,7 +20,7 @@ pub use commands::{
     coach_float_get_visibility_pref, coach_float_request_start, coach_float_set_visibility_pref,
     coach_float_stop_recording, coach_get_models, coach_get_status, coach_list_gguf_models,
     coach_set_model_for_purpose, coach_suggest, coach_switch_model, floating_toggle_compact,
-    is_coach_float_open, open_floating_coach,
+    is_coach_float_open, open_floating_coach, open_floating_coach_without_focus,
 };
 pub use nudge_engine::coach_evaluate_nudge;
 pub use trigger::coach_analyze_trigger;
