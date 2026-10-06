@@ -400,6 +400,19 @@ pub async fn parse_explicit_devices<R: Runtime>(
     Ok(ResolvedDevices { microphone, system_audio })
 }
 
+/// `trigger_kind` de la fila de la cola del lote: `"rotation"` si el trigger
+/// empieza con `"scheduler"` (jornada: aplica `MIN_SEGMENT_WORDS`), `"manual"`
+/// para todo lo demás (nunca descarta). La burbuja (`"meeting_bubble"`) cae en
+/// `"manual"`: es una grabación que el usuario pidió. Regla sin cambios; solo
+/// se extrajo para poder probarla.
+fn batch_trigger_kind(trigger: Option<&str>) -> &'static str {
+    if trigger.map_or(false, |t| t.starts_with("scheduler")) {
+        "rotation"
+    } else {
+        "manual"
+    }
+}
+
 /// Initialize recording manager, start recording, store global state, and register event listeners.
 /// This is the shared core logic used by both start_recording variants.
 ///
@@ -546,10 +559,23 @@ pub async fn initialize_recording<R: Runtime>(
         *global_manager = Some(manager);
     }
 
+    // Propiedad de la burbuja de reunión (AC-7): se fija en TODO arranque
+    // exitoso, `true` SOLO con trigger "meeting_bubble"; jornada, tray y manual
+    // pisan cualquier `true` viejo con `false` (la burbuja solo auto-detiene lo
+    // que ella arrancó). Va justo ANTES del commit, con la fase aún en
+    // `Starting` (el servicio pospone en esa fase): cuando la fase pasa a
+    // `Recording` el valor ya es el de esta sesión, sin ventana con el de la
+    // anterior. Si el commit falla, el arranque no ocurrió → `false`.
+    // `owned_by_trigger` = `trigger.as_deref() == Some("meeting_bubble")`.
+    crate::meeting_bubble::ownership::set_owned(crate::meeting_bubble::ownership::owned_by_trigger(trigger.as_deref()));
+
     // Starting→Recording: la sesión queda activa hacia afuera. Reset del flag
     // de speech detection para la nueva sesión.
     info!("🔍 Comiteando fase Recording y reseteando SPEECH_DETECTED_EMITTED");
-    start_gate.commit()?;
+    if let Err(e) = start_gate.commit() {
+        crate::meeting_bubble::ownership::set_owned(false);
+        return Err(e);
+    }
     reset_speech_detected_flag();
 
     // Modo LOTE (F3): la fila de la cola nace AQUÍ, con la grabación ya activa
@@ -561,11 +587,7 @@ pub async fn initialize_recording<R: Runtime>(
     if batch_mode {
         // El origen decide la política de descarte al finalizar: los segmentos
         // de jornada aplican MIN_SEGMENT_WORDS, los manuales NUNCA descartan.
-        let trigger_kind = if trigger.as_deref().map_or(false, |t| t.starts_with("scheduler")) {
-            "rotation"
-        } else {
-            "manual"
-        };
+        let trigger_kind = batch_trigger_kind(trigger.as_deref());
         match &meeting_folder {
             Some(folder) => {
                 let folder_str = folder.to_string_lossy().to_string();
@@ -978,5 +1000,47 @@ pub fn resolve_device_labels(
         mic_source: device_source(preferred_mic, mic_name),
         sys: truncate_label(sys_name.unwrap_or("Default System Audio")),
         sys_source: device_source(preferred_sys, sys_name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meeting_bubble::ownership::{owned_by_trigger, MEETING_BUBBLE_TRIGGER};
+
+    #[test]
+    fn trigger_kind_de_jornada_es_rotation() {
+        assert_eq!(batch_trigger_kind(Some("scheduler")), "rotation");
+        assert_eq!(batch_trigger_kind(Some("scheduler:rotation")), "rotation");
+    }
+
+    #[test]
+    fn trigger_kind_de_la_burbuja_es_manual() {
+        // AC-7: la burbuja NO cambia la política de descarte del lote.
+        assert_eq!(batch_trigger_kind(Some(MEETING_BUBBLE_TRIGGER)), "manual");
+    }
+
+    #[test]
+    fn trigger_kind_manual_tray_y_sin_trigger_es_manual() {
+        for t in [None, Some("manual"), Some("tray"), Some("command"), Some("")] {
+            assert_eq!(batch_trigger_kind(t), "manual", "{:?}", t);
+        }
+    }
+
+    #[test]
+    fn solo_el_trigger_de_la_burbuja_marca_la_grabacion_como_propia() {
+        // Misma expresión que usa `initialize_recording` al comitear.
+        assert!(owned_by_trigger(Some(MEETING_BUBBLE_TRIGGER)));
+        for t in [None, Some("manual"), Some("scheduler"), Some("tray"), Some("command")] {
+            assert!(!owned_by_trigger(t), "{:?}", t);
+        }
+    }
+
+    #[test]
+    fn device_source_clasifica_preferencia_default_y_fallback() {
+        assert_eq!(device_source(None, Some("X")), "system_default");
+        assert_eq!(device_source(Some("X"), Some("X")), "preference");
+        assert_eq!(device_source(Some("X"), Some("Y")), "fallback");
+        assert_eq!(device_source(Some("X"), None), "fallback");
     }
 }
