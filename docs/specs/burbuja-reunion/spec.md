@@ -40,6 +40,13 @@ grabación, la detiene sola cuando termina la llamada.
 8. Decisiones de planeo (del líder, en la línea de 1-7; Julio las ve en la compuerta):
    - Si el coach-float está cerrado y hay que mostrar `detected` o `ending`, se abre **compacto y sin robar el foco**. El interruptor del punto 6 es la salida para quien no lo quiera.
    - El aviso ignorado se encoge a los 30 s. La X lo suprime solo para esa reunión.
+9. **Enmienda posterior a la ejecución (2026-10-06, prueba del MSIX).** Con un Meet abierto en Opera GX y el mic silenciado la burbuja no apareció, mientras que Wispr Flow detectaba la sala de espera. Julio decidió:
+   - **todos los navegadores Chromium + Firefox** (Chrome, Edge, Opera/Opera GX, Brave, Vivaldi, Arc, Firefox);
+   - **en navegadores basta el título de reunión, sin mic**, para Meet, Zoom web y Teams web; acepta el riesgo de que Teams web en un chat dispare.
+
+   Se corrigió además un bug: Meet titula hoy `Meet: código` (dos puntos), no `Meet - …`. El título se volvió estricto: Meet solo con código de sala, sin la portada "Google Meet" ni "Zoom Workplace".
+
+   Esto **modifica AC-1** (lista de navegadores y patrones de título), **AC-3** (Windows: los navegadores salen de `EnumWindows` + exe del dueño, no del ConsentStore) y **AC-4** (macOS: ídem con CGWindowList + bundle del dueño). Las apps de escritorio no cambian. Detalle en `docs/REGLAS_AUDIO_GRABACION.md` § Burbuja de reunión.
 
 ### Hechos ya verificados durante el planeo (no re-investigar)
 
