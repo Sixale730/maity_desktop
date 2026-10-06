@@ -116,10 +116,17 @@ impl ChannelDecoder {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        // Hotfix 0.2.64 (D4): ffmpeg del lote en BELOW_NORMAL (0x4000) para no competir
+        // con lo que la persona tiene en primer plano. Nunca
+        // IDLE_PRIORITY_CLASS: el decode alimenta al transcriptor y con la PC
+        // ocupada el lote se quedaría sin PCM (job eterno con el modelo
+        // cargado). La clase es SOLO de este proceso hijo: nunca se baja la
+        // del proceso principal (captura de audio y UI).
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
         let mut child = command

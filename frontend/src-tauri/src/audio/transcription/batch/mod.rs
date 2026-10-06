@@ -20,6 +20,11 @@
 // `energy_gate::VoiceGate`; por defecto Silero (`silero_gate`, su propio
 // procesador, sin modelo residente), con la compuerta de energía como
 // alternativa (`vad: energy`) y como respaldo si Silero no carga.
+//
+// Hotfix 0.2.64 (D4): con la persona presente el hilo que infiere cada chunk
+// baja a `THREAD_PRIORITY_LOWEST` (`thread_priority`, guard RAII por hilo) y el
+// ffmpeg del decode corre en `BELOW_NORMAL_PRIORITY_CLASS`. Nunca
+// `PROCESS_MODE_BACKGROUND_BEGIN` / `THREAD_MODE_BACKGROUND_BEGIN`.
 
 pub mod chunker;
 pub mod decoder;
@@ -28,6 +33,7 @@ pub mod planner;
 pub mod presence;
 pub mod remote_config;
 pub mod silero_gate;
+pub mod thread_priority;
 pub mod transcriber;
 pub mod writer;
 

@@ -36,6 +36,7 @@ use super::planner::GateBranch;
 use super::presence;
 use super::remote_config::{self, VadKind};
 use super::silero_gate::SileroGate;
+use super::thread_priority::{chunk_priority, ChunkPriority, LowestPriorityGuard};
 use super::writer::{build_segments, write_transcripts, BatchSegmentDraft};
 use crate::audio::transcription::engine::{self, WarmOutcome};
 use crate::audio::transcription::spanish_postprocess;
@@ -352,6 +353,11 @@ async fn process_region(
 /// Inferencia de UN chunk en el blocking pool (#16). `Handle::block_on` es
 /// legal en un hilo de `spawn_blocking` (no es worker del runtime), y el poll
 /// del futuro ejecuta el cómputo ONNX ahí mismo.
+///
+/// Prioridad (hotfix 0.2.64, D4): con la persona presente, ese hilo baja a
+/// `THREAD_PRIORITY_LOWEST` mientras dura el chunk. El guard se crea DENTRO del
+/// closure (es el hilo que computa) y restaura la prioridad previa al soltarse,
+/// antes de que el hilo vuelva al pool.
 async fn transcribe_chunk(
     engine: &Arc<crate::parakeet_engine::ParakeetEngine>,
     chunk: AudioChunk,
@@ -363,13 +369,19 @@ async fn transcribe_chunk(
 
     let engine = engine.clone();
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || handle.block_on(engine.transcribe_audio(samples)))
-        .await
-        .map_err(|e| format!("batch transcribe join: {}", e))?
-        .map_err(|e| {
-            warn!("[batch] inferencia falló: {}", e);
-            e.to_string()
-        })
+    tokio::task::spawn_blocking(move || {
+        let _priority = match chunk_priority(presence::input_idle()) {
+            ChunkPriority::Lowest => LowestPriorityGuard::enter(),
+            ChunkPriority::Normal => None,
+        };
+        handle.block_on(engine.transcribe_audio(samples))
+    })
+    .await
+    .map_err(|e| format!("batch transcribe join: {}", e))?
+    .map_err(|e| {
+        warn!("[batch] inferencia falló: {}", e);
+        e.to_string()
+    })
 }
 
 fn parakeet_engine() -> Result<Arc<crate::parakeet_engine::ParakeetEngine>, String> {
