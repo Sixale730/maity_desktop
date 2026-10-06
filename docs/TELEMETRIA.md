@@ -257,8 +257,8 @@ TODOS van por el outbox nativo (`emit_event`/`emit_event_with_id` →
 |---|---|---|---|
 | `app.open` / `app.close` | `app/(main)/layout.tsx` (`AppContent`) | `app.open`: cada MONTAJE del documento main: el arranque **y cada recarga** (`window.location.href` al detener una grabación manual, `reload()` de ErrorBoundary/ChunkErrorRecovery/useConversationLive); un `referrer` no vacío delata la recarga. `app.close`: el primer `onCloseRequested`/`beforeunload`/`pagehide` del documento; la X **esconde a la bandeja**, el proceso sigue vivo. Prod, 30 días al 2026-09-23: 203 `app.open` (13 con referrer), 41 `app.close`, y 9 procesos siguieron emitiendo >10 min después de su `app.close`. **Ninguno es ciclo de vida del proceso: para eso `app.start`/`app.exit`.** | `app.open`: `referrer`, `screen`, `viewport`, `language` |
 | `nav.page_view` | `usePageViewTracker` | cada navegación | ruta |
-| `device.profile` | `healthHeartbeatService.start()` (comando `get_device_profile`) | **1× por sesión** | `cpu_cores`, `gpu_type`, `memory_gb`, `os`, `os_version`, `arch`, `build_channel`, `performance_tier` — *resource attributes*, NO se repiten en cada heartbeat (ver cardinalidad abajo). Desde 0.2.60 (en 0.2.59 solo el build piloto: 1 de 27 perfiles): `started_at_boot` (bool — el proceso arrancó por autostart del OS, no a mano) y `autostart_state` (`enabled\|enabledByPolicy\|disabled\|disabledByUser\|disabledByPolicy\|unknown` — StartupTask WinRT bajo MSIX, plugin autostart en el resto; `disabledByUser` = apagado en Task Manager y la app NO puede reactivarlo, solo mandar a `ms-settings:startupapps`). Desde 0.2.62: `signature_kind` (`store\|developer\|enterprise\|system\|none\|unknown`, null fuera de MSIX — `Package.Current.SignatureKind`; solo `store` recibe updates de la Store, así que `build_channel=store` + `developer` = copia de prueba que nunca se actualiza). Desde 0.2.62 (#83): `jornada` = `null` o `JornadaConfig` `{enabled, configured_by_user, windows: [{days_of_week (ISO, 1 = lunes), start_time "HH:MM", end_time "HH:MM"}] (máx. 3), windows_count, auto_close_enabled, auto_close_time, hourly_rotation_enabled, grace_period_minutes}`, en hora LOCAL de la PC (`status_snapshot::jornada_config`; `null` = el scheduler aún no publicó nada). Es solo la CONFIGURACIÓN: `device.profile` NO lleva `idle_reason` ni el estado dinámico de la jornada, que van en `health.heartbeat`. El JS re-emite el perfil (sin fijar su latch) mientras `jornada` sea `null`, hasta 3 emisiones por proceso (`DEVICE_PROFILE_MAX_EMITS`). En canal directo `autostart_state` puede decir `disabledByUser` (Task Manager, `StartupApproved\Run`) con el mismo predicado que auto-launch 0.5.0. También: `autostart_disabled_at` (`null` o rfc3339), `autostart_mechanism` (`startup_task\|run_key\|plugin`), `package_installed_at` (`null` o rfc3339, instalada o ACTUALIZADA por última vez) y `package_installed_at_source` (`null\|package\|nsis_uninstall_key`). Desde 0.2.62: `hiberboot_enabled` (`bool\|null` — `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power!HiberbootEnabled`, `0`→`false`, distinto de `0`→`true`, `null` fuera de Windows o si no se pudo leer el registro; con Fast Startup activo un "apagado" no reinicia el kernel, así que `os_boot_at` no cambia) |
-| `health.heartbeat` | `healthHeartbeatService` (JS) **y `logging/mem_sampler.rs` (Rust, `reason:"native"`)** | JS: cada 5 min activo / 15 min idle + start/stop de grabación. Rust: cada 15 min, SOLO si el webview lleva >20 min sin pedir `get_health_snapshot` (tray / ventana congelada) | ver abajo (+ `err_budget`, `performance_tier`). Etiquetar con `event_data->'ctx'->>'emitter'` (`webview` vs `rust`); para unir la serie de un mismo proceso, agrupar por `event_data->'ctx'->>'session_id'` (la COLUMNA `session_id` difiere entre emisores) |
+| `device.profile` | `healthHeartbeatService.start()` (comando `get_device_profile`) | **1× por sesión** | `cpu_cores`, `gpu_type`, `memory_gb`, `os`, `os_version`, `arch`, `build_channel`, `performance_tier` — *resource attributes*, NO se repiten en cada heartbeat (ver cardinalidad abajo). Desde 0.2.60 (en 0.2.59 solo el build piloto: 1 de 27 perfiles): `started_at_boot` (bool — el proceso arrancó por autostart del OS, no a mano) y `autostart_state` (`enabled\|enabledByPolicy\|disabled\|disabledByUser\|disabledByPolicy\|unknown` — StartupTask WinRT bajo MSIX, plugin autostart en el resto; `disabledByUser` = apagado en Task Manager y la app NO puede reactivarlo, solo mandar a `ms-settings:startupapps`). Desde 0.2.62: `signature_kind` (`store\|developer\|enterprise\|system\|none\|unknown`, null fuera de MSIX — `Package.Current.SignatureKind`; solo `store` recibe updates de la Store, así que `build_channel=store` + `developer` = copia de prueba que nunca se actualiza). Desde 0.2.62 (#83): `jornada` = `null` o `JornadaConfig` `{enabled, configured_by_user, windows: [{days_of_week (ISO, 1 = lunes), start_time "HH:MM", end_time "HH:MM"}] (máx. 3), windows_count, auto_close_enabled, auto_close_time, hourly_rotation_enabled, grace_period_minutes}`, en hora LOCAL de la PC (`status_snapshot::jornada_config`; `null` = el scheduler aún no publicó nada). Es solo la CONFIGURACIÓN: `device.profile` NO lleva `idle_reason` ni el estado dinámico de la jornada, que van en `health.heartbeat`. El JS re-emite el perfil (sin fijar su latch) mientras `jornada` sea `null`, hasta 3 emisiones por proceso (`DEVICE_PROFILE_MAX_EMITS`). En canal directo `autostart_state` puede decir `disabledByUser` (Task Manager, `StartupApproved\Run`) con el mismo predicado que auto-launch 0.5.0. También: `autostart_disabled_at` (`null` o rfc3339), `autostart_mechanism` (`startup_task\|run_key\|plugin`), `package_installed_at` (`null` o rfc3339, instalada o ACTUALIZADA por última vez) y `package_installed_at_source` (`null\|package\|nsis_uninstall_key`). Desde 0.2.62: `hiberboot_enabled` (`bool\|null` — `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power!HiberbootEnabled`, `0`→`false`, distinto de `0`→`true`, `null` fuera de Windows o si no se pudo leer el registro; con Fast Startup activo un "apagado" no reinicia el kernel, así que `os_boot_at` no cambia). Desde 0.2.64: `physical_cores` (`u8|null` — núcleos FÍSICOS de `sysinfo::System::physical_core_count`, cacheado en `HardwareProfile`; `cpu_cores` son hilos lógicos y el lote dimensiona el encoder de Parakeet sobre los físicos; `null` si el SO no lo reporta) |
+| `health.heartbeat` | `healthHeartbeatService` (JS) **y `logging/mem_sampler.rs` (Rust, `reason:"native"`)** | JS: cada 5 min activo / 15 min idle + start/stop de grabación. Rust: cada 15 min, SOLO si el webview lleva >20 min sin pedir `get_health_snapshot` (tray / ventana congelada) | ver abajo (+ `err_budget`, `performance_tier`, `batch_queue` desde 0.2.64). Etiquetar con `event_data->'ctx'->>'emitter'` (`webview` vs `rust`); para unir la serie de un mismo proceso, agrupar por `event_data->'ctx'->>'session_id'` (la COLUMNA `session_id` difiere entre emisores) |
 | `coach.session_summary` | **`coach/live_feedback.rs::stop()` (Rust, outbox)** — hasta 0.2.59 lo reenviaba el hook `useCoachMetricsTelemetry` desde el evento Tauri `coach-metrics` | al cerrar una sesión de coach **que existió**: sin `start()` previo no hay fila. Hasta 0.2.59 cada arranque de grabación dejaba una fila fantasma (`coach_mode:'transcript'`, voz `null`) porque `start()` llama a `stop()` primero; los históricos se filtran con `ctx->>'emitter'='webview' and user_voiced_ms is null and llm_parse_total=0` | métricas LLM + sidecar (timeouts, restarts, cooldowns, idle_kills, breaker) + picos de RAM + tier. `sidecar_idle_kills` debe ser 0 en Medium+ con tips LLM (lease de sesión, #03 auditoría). Desde F5 (sep-2026) también `coach_mode` (`transcript`\|`audio`), `user_voiced_ms`, `interlocutor_voiced_ms`, `longest_user_mono_ms`, `audio_session_ms`; en modo lote `coach_mode='audio'` y los contadores LLM/sidecar deben ser 0 (`longest_user_mono_ms` calibra `INTERRUPT_MS`). Columna `session_id` = `proc-…`, `ctx.emitter='rust'` (como el latido nativo); sobrevive al webview dormido en tray — en el piloto del 2026-09-10 solo 1 de 9 segmentos dejó summary |
 | `app.error` | `errorTelemetry` (JS: window, unhandledrejection, error-boundary, db-init), **`logging/rust_error_bridge.rs` (Rust, `source:"rust"`, outbox)** y **`telemetry/panics.rs` (Rust, `source:"rust-panic"`, outbox)** | error no manejado / boundary / `log::error!` de Rust / panic (los de Rust al outbox; el panic se drena en el siguiente arranque) | ver abajo |
 
@@ -330,6 +330,12 @@ un techo fijo**: leerla de `mem_sample_age_s`, nunca asumir 30 s.
   "queue": { ... } | null,     // último transcription-lag-update (6 campos); null en
                                // idle. AUSENTE en el nativo: lo alimenta un listener
                                // del webview, que es justo lo que está muerto.
+  "batch_queue": null | {      // desde 0.2.64, AMBOS emisores: atraso de la cola del lote,
+                               // snapshot del planner (sin consulta a DB en el latido);
+                               // null hasta la primera lectura del planner
+    "pending": 0, "processing": 0, "failed": 0,
+    "oldest_pending_age_s": null   // edad del pending más viejo en segundos; null sin pendientes
+  },
   "idle_reason": null,         // desde 0.2.62, AMBOS emisores, NIVEL SUPERIOR (no dentro de jornada);
                                // dominio cerrado (tabla abajo). null = grabando/arrancando/deteniendo
   "jornada": null | {          // desde 0.2.62, AMBOS emisores; null = scheduler aún no inicializado
@@ -347,8 +353,12 @@ un techo fijo**: leerla de `mem_sample_age_s`, nunca asumir 30 s.
 }
 ```
 
-> El nativo tampoco lleva `err_budget.webview` (limiter del JS) y manda
-> `performance_tier: null`. `idle_reason` y `jornada` salen de la MISMA función en
+> El nativo tampoco lleva `err_budget.webview` (limiter del JS). Hasta 0.2.63
+> mandaba `performance_tier: null`; desde 0.2.64 manda el tier real
+> (`HardwareProfile::detect().performance_tier`), igual que el JS, y también
+> `batch_queue` (`QueueStats` del snapshot del planner: `get_health_snapshot` lo
+> pone en `HealthSnapshot` y el JS lo copia; `emit_native_heartbeat` lo pone
+> directo). `idle_reason` y `jornada` salen de la MISMA función en
 > los dos emisores (`scheduled_recording/status_snapshot.rs::heartbeat_fields`):
 > `get_health_snapshot` los pone en `HealthSnapshot` y el JS los copia al
 > payload; `mem_sampler::emit_native_heartbeat` los pone directo. Leen una
@@ -973,6 +983,71 @@ from maity.platform_logs
 where platform='desktop' and event_type='app.error'
   and created_at > now() - interval '14 days'
 group by 1, 2 order by sesiones desc limit 20;
+```
+
+**Atraso de la cola por instalación (0.2.64)**
+
+Reglas de lectura:
+- (a) Fuente: el campo `batch_queue` del `health.heartbeat` (JS y nativo, `QueueStats` del snapshot del planner). Solo existe desde 0.2.64; antes no hay dato, no "cero".
+- (b) Se toma el ÚLTIMO latido con `batch_queue` por `install_id` (`ctx.install_id`), no por usuario: la cola es de la máquina.
+- (c) La hora es `coalesce(ctx.occurred_at, created_at)`; el latido JS no se encola sin red, el nativo sí.
+- (d) `oldest_pending_age_s` es la edad del pending más viejo: > 86400 (un día) en una PC de ≤ 8 GB es "días después o nunca", justo lo que el hotfix quiere evitar.
+- (e) `processing > 0` sostenido en latidos consecutivos con `oldest_pending_age_s` creciendo = job colgado o que tumba la app (`stt.batch_job_started` sin su `stt.batch_job`).
+
+```sql
+select distinct on (pl.event_data->'ctx'->>'install_id')
+       pl.event_data->'ctx'->>'install_id'                       as install_id,
+       pl.app_version,
+       coalesce((pl.event_data->'ctx'->>'occurred_at')::timestamptz, pl.created_at) as ts,
+       pl.event_data->>'performance_tier'                         as tier,
+       (pl.event_data->'batch_queue'->>'pending')::int            as pending,
+       (pl.event_data->'batch_queue'->>'processing')::int         as processing,
+       (pl.event_data->'batch_queue'->>'failed')::int             as failed,
+       (pl.event_data->'batch_queue'->>'oldest_pending_age_s')::bigint as oldest_pending_age_s,
+       round((pl.event_data->'mem'->>'sys_avail_mb')::numeric)    as sys_avail_mb
+from maity.platform_logs pl
+where pl.platform = 'desktop' and pl.event_type = 'health.heartbeat'
+  and pl.event_data->'batch_queue' is not null
+  and jsonb_typeof(pl.event_data->'batch_queue') = 'object'
+  and pl.created_at > now() - interval '7 days'
+order by pl.event_data->'ctx'->>'install_id',
+         coalesce((pl.event_data->'ctx'->>'occurred_at')::timestamptz, pl.created_at) desc;
+```
+
+Las PCs con atraso: envolverla en `select * from (…) q where pending > 0 order by oldest_pending_age_s desc nulls last`.
+
+**Alerta de capacidad (0.2.64)**
+
+Reglas de lectura:
+- (a) Fuente: `stt.batch_job` con `outcome in ('saved','discarded')` (los terminales con métricas). `wall_ms` y `audio_secs` solo vienen en filas con métricas: las filas sin ellas no suman.
+- (b) La razón es `sum(wall_ms)/1000 / sum(audio_secs)` por `install_id` × día: segundos de pared transcribiendo por segundo de audio. > 0.8 = esa instalación pasa más del 80 % del tiempo del audio transcribiendo: la cola no se vacía a la velocidad a la que se graba.
+- (c) El día es CDMX (`America/Mexico_City`) sobre `coalesce(ctx.occurred_at, created_at)`.
+- (d) `proc_cpu_pct_avg` y `min_sys_avail_mb` (desde 0.2.64) dicen si el cuello es CPU o memoria; `memory_gb` y `tier` segmentan.
+- (e) Un día con poco audio da razones ruidosas: filtrar por `audio_h` mínimo si hace falta.
+
+```sql
+select pl.event_data->'ctx'->>'install_id' as install_id,
+       (coalesce((pl.event_data->'ctx'->>'occurred_at')::timestamptz, pl.created_at)
+          at time zone 'America/Mexico_City')::date as dia,
+       max(pl.event_data->>'memory_gb')                      as memory_gb,
+       max(pl.event_data->>'tier')                           as tier,
+       count(*)                                              as jobs,
+       round(sum((pl.event_data->>'audio_secs')::numeric) / 3600, 2) as audio_h,
+       round(sum((pl.event_data->>'wall_ms')::numeric) / 1000 / 3600, 2) as pared_h,
+       round(sum((pl.event_data->>'wall_ms')::numeric) / 1000
+             / nullif(sum((pl.event_data->>'audio_secs')::numeric), 0), 2) as razon,
+       round(avg((pl.event_data->>'proc_cpu_pct_avg')::numeric), 0)      as cpu_prom_pct,
+       min((pl.event_data->>'min_sys_avail_mb')::bigint)                 as ram_libre_min_mb
+from maity.platform_logs pl
+where pl.platform = 'desktop' and pl.event_type = 'stt.batch_job'
+  and pl.event_data->>'outcome' in ('saved', 'discarded')
+  and pl.event_data->>'wall_ms' is not null
+  and pl.event_data->>'audio_secs' is not null
+  and pl.created_at > now() - interval '14 days'
+group by 1, 2
+having sum((pl.event_data->>'wall_ms')::numeric) / 1000
+       / nullif(sum((pl.event_data->>'audio_secs')::numeric), 0) > 0.8
+order by dia desc, razon desc;
 ```
 
 ## Runbook: "un usuario reporta que Maity traba su máquina"

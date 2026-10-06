@@ -341,6 +341,9 @@ pub struct HealthSnapshot {
     pub idle_reason: Option<&'static str>,
     /// Estado dinámico del scheduler de jornada (§1.2); None = scheduler aún no inicializado.
     pub jornada: Option<crate::scheduled_recording::status_snapshot::JornadaTelemetry>,
+    /// Atraso de la cola del lote (snapshot del planner, sin consulta a DB en el
+    /// latido); None hasta la primera lectura. Desde 0.2.64 (hotfix-0264-lote, C3).
+    pub batch_queue: Option<crate::database::repositories::batch_queue::QueueStats>,
 }
 
 /// Métricas de salud en UNA invocación IPC: memoria por proceso, fase de
@@ -380,6 +383,7 @@ pub async fn get_health_snapshot() -> Result<HealthSnapshot, String> {
         err_budget: super::rust_error_bridge::budget_snapshot(),
         idle_reason,
         jornada,
+        batch_queue: crate::audio::transcription::batch::planner::queue_stats_snapshot(),
     })
 }
 
@@ -455,6 +459,9 @@ pub struct DeviceProfile {
     /// "apagado" no reinicia el kernel — `os_boot_at` no cambia. `None` fuera de
     /// Windows o si no se pudo leer el valor. Desde 0.2.62 (fixes-pre-0262, F3).
     pub hiberboot_enabled: Option<bool>,
+    /// Núcleos FÍSICOS (sysinfo `physical_core_count`, cacheado en el perfil);
+    /// `cpu_cores` son hilos lógicos. `None` si el SO no lo reporta. Desde 0.2.64.
+    pub physical_cores: Option<u8>,
 }
 
 /// Convierte el DWORD crudo de `HiberbootEnabled` a bool: pura, testeable sin
@@ -534,6 +541,7 @@ pub async fn get_device_profile<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> 
         package_installed_at_source: installed.map(|(_, src)| src),
         jornada: crate::scheduled_recording::status_snapshot::jornada_config(),
         hiberboot_enabled: read_hiberboot_enabled(),
+        physical_cores: hw.physical_cores,
     }
 }
 
@@ -586,9 +594,19 @@ mod health_snapshot_tests {
                 }),
                 settings_load: "ok",
             }),
+            batch_queue: Some(crate::database::repositories::batch_queue::QueueStats {
+                pending: 3,
+                processing: 1,
+                failed: 0,
+                oldest_pending_age_s: Some(120),
+            }),
         };
 
         let v = serde_json::to_value(&snapshot).expect("HealthSnapshot serializable");
+        assert_eq!(v["batch_queue"]["pending"], 3);
+        assert_eq!(v["batch_queue"]["processing"], 1);
+        assert_eq!(v["batch_queue"]["failed"], 0);
+        assert_eq!(v["batch_queue"]["oldest_pending_age_s"], 120);
         assert_eq!(v["phase"], "recording");
         assert_eq!(v["lag_seconds"], 3);
         assert_eq!(v["mem_sample_age_s"], 7);
@@ -657,6 +675,7 @@ mod health_snapshot_tests {
             package_installed_at_source: None,
             jornada: None,
             hiberboot_enabled: None,
+            physical_cores: Some(4),
         };
 
         let v = serde_json::to_value(&profile).expect("DeviceProfile serializable");
@@ -692,6 +711,7 @@ mod health_snapshot_tests {
             package_installed_at_source: None,
             jornada: None,
             hiberboot_enabled: None,
+            physical_cores: Some(4),
         };
 
         let v = serde_json::to_value(&profile).expect("DeviceProfile serializable");
@@ -722,6 +742,7 @@ mod health_snapshot_tests {
             package_installed_at_source: Some("package"),
             jornada: None,
             hiberboot_enabled: None,
+            physical_cores: Some(4),
         };
 
         let v = serde_json::to_value(&profile).expect("DeviceProfile serializable");
@@ -750,6 +771,7 @@ mod health_snapshot_tests {
             package_installed_at_source: None,
             jornada: None,
             hiberboot_enabled: None,
+            physical_cores: Some(4),
         };
 
         let v = serde_json::to_value(&profile).expect("DeviceProfile serializable");
@@ -798,10 +820,13 @@ mod health_snapshot_tests {
             package_installed_at_source: None,
             jornada: None,
             hiberboot_enabled: Some(true),
+            physical_cores: Some(4),
         };
 
         let v = serde_json::to_value(&profile).expect("DeviceProfile serializable");
         assert_eq!(v["hiberboot_enabled"], true);
+        assert_eq!(v["physical_cores"], 4);
+        assert!(v.as_object().unwrap().contains_key("physical_cores"));
         assert!(v.as_object().unwrap().contains_key("hiberboot_enabled"));
     }
 
@@ -822,6 +847,7 @@ mod health_snapshot_tests {
             err_budget: None,
             idle_reason: None,
             jornada: None,
+            batch_queue: None,
         };
 
         let v = serde_json::to_value(&snapshot).expect("serializable");
