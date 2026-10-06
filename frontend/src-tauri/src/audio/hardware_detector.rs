@@ -4,7 +4,10 @@ use log::info;
 /// Hardware capabilities for audio processing optimization
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareProfile {
+    /// Hilos LOGICOS (`available_parallelism`). No renombrar: telemetria historica.
     pub cpu_cores: u8,
+    /// Nucleos FISICOS (sysinfo `physical_core_count`); `None` si el SO no lo informa.
+    pub physical_cores: Option<u8>,
     pub has_gpu_acceleration: bool,
     pub gpu_type: GpuType,
     pub memory_gb: u8,
@@ -72,12 +75,14 @@ impl HardwareProfile {
     /// Perform hardware detection
     fn detect_hardware() -> HardwareProfile {
         let cpu_cores = Self::detect_cpu_cores();
+        let physical_cores = Self::detect_physical_cores();
         let (has_gpu_acceleration, gpu_type) = Self::detect_gpu();
         let memory_gb = Self::detect_memory_gb();
         let performance_tier = Self::calculate_performance_tier(cpu_cores, &gpu_type, memory_gb);
 
         HardwareProfile {
             cpu_cores,
+            physical_cores,
             has_gpu_acceleration,
             gpu_type,
             memory_gb,
@@ -90,6 +95,27 @@ impl HardwareProfile {
         std::thread::available_parallelism()
             .map(|n| n.get().min(255) as u8)
             .unwrap_or(4) // Default to 4 cores
+    }
+
+    /// Parsea un conteo de nucleos (override de pruebas): entero 1..=255. Pura.
+    fn parse_physical_cores(val: Option<&str>) -> Option<u8> {
+        val.and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .map(|n| n.min(255) as u8)
+    }
+
+    /// Detect number of PHYSICAL cores. Override de pruebas `MAITY_PHYSICAL_CORES`
+    /// (pareja de `MEMORY_GB`); si no, sysinfo (se calcula en cada llamada, por eso
+    /// se cachea en el perfil).
+    fn detect_physical_cores() -> Option<u8> {
+        if let Some(v) =
+            Self::parse_physical_cores(std::env::var("MAITY_PHYSICAL_CORES").ok().as_deref())
+        {
+            return Some(v);
+        }
+        sysinfo::System::new()
+            .physical_core_count()
+            .map(|n| n.clamp(1, 255) as u8)
     }
 
     /// Detect GPU acceleration capabilities
@@ -319,6 +345,16 @@ mod tests {
         assert!(profile.cpu_cores > 0);
         // Performance optimization: remove println! from tests
         log::debug!("Detected profile: {:?}", profile);
+    }
+
+    #[test]
+    fn physical_cores_override_de_pruebas() {
+        assert_eq!(HardwareProfile::parse_physical_cores(Some("6")), Some(6));
+        assert_eq!(HardwareProfile::parse_physical_cores(Some(" 4 ")), Some(4));
+        assert_eq!(HardwareProfile::parse_physical_cores(Some("0")), None);
+        assert_eq!(HardwareProfile::parse_physical_cores(Some("abc")), None);
+        assert_eq!(HardwareProfile::parse_physical_cores(Some("999")), Some(255));
+        assert_eq!(HardwareProfile::parse_physical_cores(None), None);
     }
 
     #[test]
