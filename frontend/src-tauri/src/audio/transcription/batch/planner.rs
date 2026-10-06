@@ -36,7 +36,7 @@ use crate::logging::telemetry::status::TelemetryStatus;
 use crate::logging::mem_sampler::{self, PressureLevel};
 
 use super::remote_config::{self, BatchMode, EffectiveTuning};
-use super::transcriber::transcribe_folder;
+use super::transcriber::{transcribe_folder, BatchError, JobOptions};
 
 // Los pisos de memoria y el tope de CPU ya NO son constantes de este módulo
 // (hotfix 0.2.64): viven en `remote_config::EffectiveTuning` — defaults
@@ -765,7 +765,10 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
             job.attempts + 1,
             job.folder_path
         );
-        let result = transcribe_folder(app, Path::new(&job.folder_path), "transcripts.json").await;
+        // La rama decide si el job puede abortar por regreso (solo `Away`).
+        let opts = JobOptions { branch: branch(&inputs), vad: inputs.tuning.vad };
+        let result =
+            transcribe_folder(app, Path::new(&job.folder_path), "transcripts.json", &opts).await;
         processed_any = true;
         passed += 1;
         match result {
@@ -794,7 +797,39 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
                     }
                 }
             }
-            Err(e) => {
+            Err(BatchError::Aborted(reason)) => {
+                // La persona volvió a media transcripción de ausencia: NO es un
+                // fallo. El job regresa a `pending` SIN gastar intento, se
+                // suelta el modelo (el lease ya cayó al salir del transcriptor)
+                // y la pasada termina: alguien está usando la PC.
+                info!("[batch-planner] job {} abortado ({}): vuelve a pendiente", job.id, reason);
+                match BatchQueueRepository::requeue(&pool, job.id, reason).await {
+                    Ok(true) => {}
+                    Ok(false) => warn!("[batch-planner] job {}: requeue sin fila en processing", job.id),
+                    Err(e) => warn!("[batch-planner] job {}: requeue falló: {}", job.id, e),
+                }
+                emit_status(app, &job.folder_path, None, "pending", Some(&job.trigger_kind), None);
+                let outcome =
+                    crate::audio::transcription::engine::unload_stt(app, "batch_aborted").await;
+                info!("[batch-planner] aborto por regreso, unload: {:?}", outcome);
+                emit_batch_job(
+                    app,
+                    &job.trigger_kind,
+                    path,
+                    recovered,
+                    TelemetryStatus::Skipped,
+                    // Número del intento en curso (como los demás outcomes);
+                    // `requeue` NO lo quemó en la cola.
+                    job.attempts + 1,
+                    None,
+                    "aborted",
+                    None,
+                    &[("abort_reason", serde_json::json!(reason))],
+                )
+                .await;
+                return;
+            }
+            Err(BatchError::Failed(e)) => {
                 warn!("[batch-planner] job {} falló: {}", job.id, e);
                 let _ = BatchQueueRepository::fail(&pool, job.id, &e, MAX_ATTEMPTS).await;
                 failed_this_pass.push(job.id);
