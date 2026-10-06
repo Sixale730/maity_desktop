@@ -5,6 +5,9 @@ use ort::session::Session;
 use ort::value::TensorRef;
 use regex::Regex;
 
+use crate::audio::transcription::batch::remote_config::EffectiveTuning;
+use crate::audio::transcription::onnx_providers::SessionTuning;
+
 use std::fs;
 use std::path::Path;
 
@@ -38,6 +41,39 @@ pub enum ParakeetError {
     OutputNotFound(String),
     #[error("Failed to get tensor shape for input: {0}")]
     TensorShape(String),
+}
+
+/// Hilos y spinning de cada sesion ONNX de Parakeet. Pura.
+///
+/// - Encoder (`encoder-model`): es el cuello de botella de computo. Va sobre
+///   NUCLEOS FISICOS (`fisicos / 2`, entre 1 y 2) y no sobre los logicos: en
+///   Intel hibrido y con SMT los hilos extra compiten por el mismo core y suben
+///   la CPU sin bajar el tiempo (`docs/INVESTIGACION_PARAKEET_HANDY_MEETILY.md`
+///   §7). Sin dato de fisicos se asume `logicos / 2`. `encoder_threads` remoto manda.
+/// - Decoder/joint (`decoder_joint-model`) y mel (`nemo128`): 1 hilo
+///   (`small_threads`). Son sesiones chicas que se invocan muchas veces; con mas
+///   hilos el coste de sincronizar supera el computo (medicion 2026-10-05: -38 %
+///   de CPU en el decode a cambio de +1.6 s por 5 min).
+/// - `allow_spinning` (default false) en las tres: la espera activa quema CPU
+///   entre llamadas sin acelerar nada.
+pub(crate) fn parakeet_session_tuning(
+    label: &str,
+    physical_cores: Option<u8>,
+    logical_cores: u8,
+    cfg: &EffectiveTuning,
+) -> SessionTuning {
+    let intra_threads = if label == "encoder-model" {
+        cfg.encoder_threads.unwrap_or_else(|| {
+            let physical = physical_cores.unwrap_or(logical_cores / 2).max(1) as usize;
+            (physical / 2).clamp(1, 2)
+        })
+    } else {
+        cfg.small_threads
+    };
+    SessionTuning {
+        intra_threads: Some(intra_threads.max(1)),
+        allow_spinning: cfg.allow_spinning,
+    }
 }
 
 pub struct ParakeetModel {
@@ -122,13 +158,21 @@ impl ParakeetModel {
         // (docs/ONNX_EXECUTION_PROVIDERS.md).
         let prefer_gpu = false;
 
-        let session = crate::audio::transcription::onnx_providers::build_session(
+        // Hilos y espera activa por sesion (hotfix 0.2.64). Vive aqui, en
+        // `init_session`, para que el reciclado (`recycle_reload` ->
+        // `ParakeetModel::new`) herede el mismo tuning que la carga inicial.
+        let hw = crate::audio::hardware_detector::HardwareProfile::detect();
+        let cfg = crate::audio::transcription::batch::remote_config::current();
+        let tuning = parakeet_session_tuning(model_name, hw.physical_cores, hw.cpu_cores, &cfg);
+
+        let session = crate::audio::transcription::onnx_providers::build_session_with(
             &model_dir.as_ref().join(&model_filename),
             crate::audio::transcription::onnx_providers::OnnxSessionOpts {
                 disable_arena: true,
                 prefer_gpu,
                 label: model_name,
             },
+            tuning,
         )?;
 
         for input in &session.inputs {
@@ -487,5 +531,53 @@ impl ParakeetModel {
         })?;
 
         Ok(timestamped_result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> EffectiveTuning {
+        EffectiveTuning::default()
+    }
+
+    fn enc(phys: Option<u8>, logical: u8, c: &EffectiveTuning) -> SessionTuning {
+        parakeet_session_tuning("encoder-model", phys, logical, c)
+    }
+
+    #[test]
+    fn encoder_sobre_fisicos_tabla() {
+        let c = cfg();
+        assert_eq!(enc(Some(6), 12, &c).intra_threads, Some(2));
+        assert_eq!(enc(Some(4), 8, &c).intra_threads, Some(2));
+        assert_eq!(enc(Some(2), 4, &c).intra_threads, Some(1));
+        assert_eq!(enc(None, 8, &c).intra_threads, Some(2));
+        assert_eq!(enc(None, 4, &c).intra_threads, Some(1));
+    }
+
+    #[test]
+    fn override_remoto_del_encoder_manda() {
+        let mut c = cfg();
+        c.encoder_threads = Some(3);
+        assert_eq!(enc(Some(2), 4, &c).intra_threads, Some(3));
+    }
+
+    #[test]
+    fn sesiones_chicas_siempre_un_hilo() {
+        let c = cfg();
+        for label in ["decoder_joint-model", "nemo128"] {
+            let t = parakeet_session_tuning(label, Some(16), 32, &c);
+            assert_eq!(t.intra_threads, Some(1));
+        }
+    }
+
+    #[test]
+    fn spinning_apagado_por_default_y_respeta_config() {
+        let c = cfg();
+        assert!(!enc(Some(6), 12, &c).allow_spinning);
+        let mut c2 = cfg();
+        c2.allow_spinning = true;
+        assert!(parakeet_session_tuning("nemo128", None, 4, &c2).allow_spinning);
     }
 }
