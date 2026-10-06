@@ -27,6 +27,10 @@ const NOOP_SET_IS_RECORDING = () => { /* RecordingStateContext es la fuente de v
 interface WidgetStartPayload {
   micDevice?: string | null;
   sysDevice?: string | null;
+  /** Origen del pedido (p. ej. 'meeting_bubble'). No debe empezar con 'scheduler'. */
+  trigger?: string | null;
+  /** Nombre de la reunión (p. ej. 'Reunión de Zoom'). */
+  meetingName?: string | null;
 }
 
 /**
@@ -126,7 +130,11 @@ export function RecordingWidgetListener() {
           });
         }
 
-        handleRecordingStart();
+        handleRecordingStart(
+          payload?.trigger
+            ? { trigger: payload.trigger, meetingName: payload.meetingName ?? undefined }
+            : undefined,
+        );
       },
     );
   }, []);
