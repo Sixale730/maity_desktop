@@ -12,10 +12,17 @@
 //
 // #16 (auditoría): la inferencia de cada chunk corre en `spawn_blocking` — el
 // cómputo ONNX no bloquea un worker del runtime async ni en lote.
+//
+// Aborto por regreso (hotfix 0.2.64, decisión 1 de la spec): un job que corre
+// en la rama `Away` del gate (piso de memoria relajado) se corta ENTRE chunks
+// si la persona vuelve a usar la PC (`should_abort`). El job regresa a
+// `pending` sin gastar intento y el planner descarga el modelo. `Normal` y
+// `Drain` nunca abortan: su piso ya es el estricto.
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use serde::Serialize;
@@ -24,9 +31,64 @@ use tauri::{AppHandle, Runtime};
 use super::chunker::{chunk_region, AudioChunk};
 use super::decoder::{BatchChannel, ChannelDecoder, SAMPLE_RATE};
 use super::energy_gate::{EnergyGate, VoicedRegion};
+use super::planner::GateBranch;
+use super::presence;
+use super::remote_config::{self, VadKind};
 use super::writer::{build_segments, write_transcripts, BatchSegmentDraft};
 use crate::audio::transcription::engine::{self, WarmOutcome};
 use crate::audio::transcription::spanish_postprocess;
+
+/// Opciones de un job de lote: la rama del gate que lo autorizó (decide si
+/// puede abortar por regreso) y el detector de voz.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JobOptions {
+    pub branch: GateBranch,
+    pub vad: VadKind,
+}
+
+impl Default for JobOptions {
+    /// `Normal` (nunca aborta) y el VAD del tuning vigente. Lo usa el comando dev.
+    fn default() -> Self {
+        Self {
+            branch: GateBranch::Normal,
+            vad: remote_config::current().vad,
+        }
+    }
+}
+
+/// Resultado no exitoso de un job de lote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchError {
+    /// Corte voluntario (p. ej. `"user_returned"`): NO es un fallo — el
+    /// planner hace `requeue` sin quemar intento y descarga el modelo.
+    Aborted(&'static str),
+    /// Fallo real (decode, carga del motor, inferencia, escritura): camino de
+    /// `fail` con intento, como antes.
+    Failed(String),
+}
+
+impl fmt::Display for BatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BatchError::Aborted(reason) => write!(f, "aborted: {}", reason),
+            BatchError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for BatchError {
+    fn from(e: String) -> Self {
+        BatchError::Failed(e)
+    }
+}
+
+/// Pura. ¿Cortar el job antes del siguiente chunk? Solo en la rama `Away` y
+/// solo si hubo entrada de teclado/ratón hace menos de `AWAY_AFTER` (la
+/// persona volvió). `None` (no se pudo leer / no Windows) no aborta: el gate ya
+/// exigió ausencia para entrar a esta rama.
+pub(crate) fn should_abort(branch: GateBranch, input_idle: Option<Duration>) -> bool {
+    branch == GateBranch::Away && input_idle.is_some_and(|d| d < presence::AWAY_AFTER)
+}
 
 /// Métricas de un job de lote — el instrumento de la F1 para decidir el flip:
 /// WER se compara contra el transcripts.json del streaming; RTF y pico de RAM
@@ -57,19 +119,30 @@ pub async fn batch_transcribe_folder<R: Runtime>(
     app: AppHandle<R>,
     folder_path: String,
 ) -> Result<BatchMetrics, String> {
-    transcribe_folder(&app, Path::new(&folder_path), "transcripts.batch.json").await
+    transcribe_folder(
+        &app,
+        Path::new(&folder_path),
+        "transcripts.batch.json",
+        &JobOptions::default(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Corre el lote completo sobre una carpeta de grabación (`audio.mp4` dentro).
-/// Escribe los segmentos a `output_filename` en la misma carpeta.
+/// Escribe los segmentos a `output_filename` en la misma carpeta. Con
+/// `opts.branch == Away` puede devolver `BatchError::Aborted("user_returned")`
+/// entre chunks (sin escribir `output_filename`); el lease se suelta por Drop
+/// y el decoder mata a ffmpeg al soltarse (`kill_on_drop`).
 pub(crate) async fn transcribe_folder<R: Runtime>(
     app: &AppHandle<R>,
     folder: &Path,
     output_filename: &str,
-) -> Result<BatchMetrics, String> {
+    opts: &JobOptions,
+) -> Result<BatchMetrics, BatchError> {
     let audio_path = folder.join("audio.mp4");
     if !audio_path.exists() {
-        return Err(format!("No existe {}", audio_path.display()));
+        return Err(BatchError::Failed(format!("No existe {}", audio_path.display())));
     }
     let ffmpeg = crate::audio::ffmpeg::find_ffmpeg_path()
         .ok_or_else(|| "ffmpeg no disponible para el decode por lote".to_string())?;
@@ -83,14 +156,23 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
     crate::logging::mem_sampler::snapshot_now("batch-load");
     match engine::ensure_stt_warm_parakeet(app, "batch").await? {
         WarmOutcome::SkippedNoSession => {
-            return Err("Sin sesión: el lote no transcribe (mismo gate que la grabación)".into())
+            return Err(BatchError::Failed(
+                "Sin sesión: el lote no transcribe (mismo gate que la grabación)".into(),
+            ))
         }
         WarmOutcome::SkippedRegistration => {
-            return Err("Registro incompleto: el lote no transcribe".into())
+            return Err(BatchError::Failed(
+                "Registro incompleto: el lote no transcribe".into(),
+            ))
         }
         _ => {}
     }
     let engine_arc = parakeet_engine()?;
+    info!(
+        "[batch] job en rama {} (vad pedido {:?})",
+        opts.branch.as_str(),
+        opts.vad
+    );
 
     let start = Instant::now();
     let lang_pref = crate::get_language_preference_internal();
@@ -118,6 +200,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
                     &mut drafts,
                     &mut voiced_secs,
                     &mut discarded,
+                    opts.branch,
                 )
                 .await?;
             }
@@ -131,6 +214,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
                 &mut drafts,
                 &mut voiced_secs,
                 &mut discarded,
+                opts.branch,
             )
             .await?;
         }
@@ -179,7 +263,10 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
 
 /// Trocea una región y transcribe sus chunks, acumulando borradores con el
 /// mismo post-procesado que el worker de streaming (anti-hallucination +
-/// enhance).
+/// enhance). Antes de CADA chunk evalúa el aborto por regreso (`should_abort`):
+/// un job de ausencia se corta en ≤ 1 chunk (≤ 30 s de audio) al volver la
+/// persona.
+#[allow(clippy::too_many_arguments)]
 async fn process_region(
     engine: &Arc<crate::parakeet_engine::ParakeetEngine>,
     region: VoicedRegion,
@@ -188,9 +275,14 @@ async fn process_region(
     drafts: &mut Vec<BatchSegmentDraft>,
     voiced_secs: &mut f64,
     discarded: &mut usize,
-) -> Result<(), String> {
+    branch: GateBranch,
+) -> Result<(), BatchError> {
     *voiced_secs += region.duration_secs();
     for chunk in chunk_region(region) {
+        if should_abort(branch, presence::input_idle()) {
+            info!("[batch] la persona volvió: se aborta el job de ausencia entre chunks");
+            return Err(BatchError::Aborted("user_returned"));
+        }
         let start_secs = chunk.start_secs();
         let duration_secs = chunk.duration_secs();
         let raw = transcribe_chunk(engine, chunk).await?;
@@ -248,4 +340,51 @@ fn parakeet_engine() -> Result<Arc<crate::parakeet_engine::ParakeetEngine>, Stri
         .as_ref()
         .cloned()
         .ok_or_else(|| "Parakeet sin inicializar tras ensure_stt_warm_parakeet".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_abort_tabla() {
+        let s30 = Some(Duration::from_secs(30));
+        let m11 = Some(Duration::from_secs(11 * 60));
+        let casos: &[(GateBranch, Option<Duration>, bool, &str)] = &[
+            (GateBranch::Away, s30, true, "ausencia + entrada hace 30 s ⇒ volvió"),
+            (GateBranch::Away, m11, false, "ausencia + 11 min quieta ⇒ sigue fuera"),
+            (GateBranch::Away, None, false, "ausencia + sin lectura ⇒ no aborta"),
+            (GateBranch::Normal, s30, false, "normal nunca aborta"),
+            (GateBranch::Drain, s30, false, "drenaje nunca aborta"),
+        ];
+        for (branch, idle, esperado, caso) in casos {
+            assert_eq!(should_abort(*branch, *idle), *esperado, "{}", caso);
+        }
+    }
+
+    #[test]
+    fn should_abort_en_el_borde_de_away_after() {
+        // Justo en AWAY_AFTER la persona sigue ausente (misma frontera que `is_away`).
+        assert!(!should_abort(GateBranch::Away, Some(presence::AWAY_AFTER)));
+        assert!(should_abort(
+            GateBranch::Away,
+            Some(presence::AWAY_AFTER - Duration::from_millis(1))
+        ));
+    }
+
+    #[test]
+    fn job_options_default_es_normal_y_no_aborta() {
+        let o = JobOptions::default();
+        assert_eq!(o.branch, GateBranch::Normal);
+        assert_eq!(o.vad, remote_config::current().vad);
+        assert!(!should_abort(o.branch, Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn batch_error_string_es_fallo_y_display() {
+        let e: BatchError = "decode roto".to_string().into();
+        assert_eq!(e, BatchError::Failed("decode roto".into()));
+        assert_eq!(e.to_string(), "decode roto");
+        assert_eq!(BatchError::Aborted("user_returned").to_string(), "aborted: user_returned");
+    }
 }
