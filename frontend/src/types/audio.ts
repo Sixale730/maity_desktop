@@ -56,6 +56,13 @@ export interface RecordingPreferences {
    * `set_recording_preferences` (reemplazo entero) lo resetearía al default.
    */
   transcription_mode?: 'streaming' | 'batch';
+  /**
+   * Burbuja de reunión: el coach-float se expande cuando una app de llamadas
+   * usa el micrófono y ofrece grabar. Opcional por el mismo motivo que
+   * `audio_retention_days`; Rust siempre lo devuelve (serde default `true`).
+   * `undefined` se interpreta como encendido.
+   */
+  meeting_bubble_enabled?: boolean;
 }
 
 // Subset of RecordingPreferences for device-only config

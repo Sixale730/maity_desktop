@@ -158,6 +158,18 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     await Analytics.track('transcription_mode_changed', { mode });
   };
 
+  // Mismo objeto de estado y mismo escritor que el resto (lee-fusiona-escribe).
+  const handleMeetingBubbleToggle = async (enabled: boolean) => {
+    const newPreferences = { ...preferences, meeting_bubble_enabled: enabled };
+    setPreferences(newPreferences);
+    await savePreferences(newPreferences, {
+      title: 'Preferencia guardada',
+      description: enabled
+        ? 'Maity te avisará cuando entres a una reunión.'
+        : 'Maity ya no te avisará cuando entres a una reunión.',
+    });
+  };
+
   const handleDeviceChange = async (devices: SelectedDevices) => {
     const newPreferences = {
       ...preferences,
@@ -347,6 +359,21 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <Switch
           checked={showRecordingNotification}
           onCheckedChange={handleNotificationToggle}
+        />
+      </div>
+
+      {/* Burbuja de reunión (mic en uso). undefined = encendido. */}
+      <div className="flex items-center justify-between p-4 border rounded-lg">
+        <div className="flex-1">
+          <div className="font-medium">Avisarme cuando entre a una reunión</div>
+          <div className="text-sm text-muted-foreground">
+            Maity detecta cuando una app de llamadas usa tu micrófono y te ofrece grabar.
+          </div>
+        </div>
+        <Switch
+          checked={preferences.meeting_bubble_enabled ?? true}
+          onCheckedChange={handleMeetingBubbleToggle}
+          disabled={prefsLocked}
         />
       </div>
 
