@@ -513,6 +513,14 @@ impl ParakeetEngine {
                 *self.current_model.write().await = Some(model);
                 *self.current_model_name.write().await = Some(model_name.to_string());
 
+                // Carga fresca: el conteo hacia PARAKEET_RECYCLE_EVERY arranca de cero
+                // (si no, un job por hora acumulaba y reciclaba justo tras cargar).
+                let discarded = self.lifecycle.reset();
+                log::info!(
+                    "Parakeet lifecycle: contador de reciclado a cero al cargar (descartadas {} inferencias)",
+                    discarded
+                );
+
                 log::info!(
                     "Successfully loaded Parakeet model: {} ({})",
                     model_name,
