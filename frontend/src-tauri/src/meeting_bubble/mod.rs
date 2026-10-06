@@ -6,9 +6,16 @@
 //! abiertos fue justo el bug que obligó a apagar el detector viejo.
 //!
 //! Este módulo es independiente de `meeting_detector/` (que sigue apagado).
+//!
+//! Piezas: `classify` (allow-list pura), `tracker` (máquina de estados pura),
+//! `signal` (lectura por SO), `ownership` (¿la grabación actual la arrancó la
+//! burbuja?), `service` (loop de 2 s con gates, `emit_to("coach-float", …)` y
+//! auto-stop) y `commands` (get_state / start / dismiss / keep_recording).
 
 pub mod classify;
+pub mod commands;
 pub mod ownership;
+pub mod service;
 pub mod signal;
 pub mod tracker;
 
