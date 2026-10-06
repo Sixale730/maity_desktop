@@ -191,6 +191,10 @@ export interface BatchTranscriptionStatusPayload {
   folderPath: string
   status: BatchTranscriptionStatus
   trigger?: BatchTranscriptionTrigger | null
+  /** Por qué espera un `pending` (aditivo, 0.2.64): memoria, CPU o modo apagado. */
+  deferred?: 'memory' | 'cpu' | 'mode_off' | null
+  /** Motivo de un `discarded`/`failed` (p. ej. `no_speech`); aditivo. */
+  reason?: string | null
 }
 
 /** Acción de remediación sugerida por Rust para un error de dispositivo. */

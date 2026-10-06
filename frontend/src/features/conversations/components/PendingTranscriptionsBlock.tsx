@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { pendingLabel, type PendingDeferred } from './pendingLabel';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Clock, FileAudio, Loader2 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
@@ -102,6 +103,8 @@ export function PendingTranscriptionsBlock() {
   const { maityUser } = useAuth();
   const queryClient = useQueryClient();
   const [retryingPaths, setRetryingPaths] = useState<Set<string>>(new Set());
+  // Último motivo de espera avisado por el planner (una sola carpeta a la vez).
+  const [lastDeferred, setLastDeferred] = useState<PendingDeferred | null>(null);
 
   const { data: rows } = useQuery({
     queryKey: [BATCH_QUEUE_QUERY_KEY, maityUser?.id],
@@ -129,6 +132,12 @@ export function PendingTranscriptionsBlock() {
     const onStatus = (e: Event) => {
       const detail = (e as CustomEvent<BatchTranscriptionStatusPayload>).detail;
       void queryClient.invalidateQueries({ queryKey: [BATCH_QUEUE_QUERY_KEY] });
+      if (detail?.status === 'pending' && detail.deferred) {
+        setLastDeferred({ folderPath: detail.folderPath, kind: detail.deferred });
+      } else if (detail && detail.status !== 'pending') {
+        // processing|ready|discarded|failed de esa carpeta: el motivo ya no aplica.
+        setLastDeferred((prev) => (prev && prev.folderPath === detail.folderPath ? null : prev));
+      }
       if (detail?.status === 'ready' || detail?.status === 'discarded') {
         void queryClient.invalidateQueries({ queryKey: ['local-conversations'] });
       }
@@ -196,8 +205,7 @@ export function PendingTranscriptionsBlock() {
     return (
       <Badge variant="outline" className="text-xs gap-1 text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-500/40">
         <Clock className="h-3 w-3" />
-        Pendiente de transcribir
-        {row.attempts > 0 ? ` · reintento ${row.attempts}` : ''}
+        {pendingLabel(row, lastDeferred)}
       </Badge>
     );
   };

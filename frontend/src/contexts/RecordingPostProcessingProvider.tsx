@@ -79,6 +79,7 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
   const router = useRouter();
 
   // Mantener ref estable al callback para evitar re-subscripciones innecesarias
+  const noVoiceToastedRef = useRef<Set<string>>(new Set());
   const handleRecordingStopRef = useRef(handleRecordingStop);
   useEffect(() => {
     handleRecordingStopRef.current = handleRecordingStop;
@@ -242,6 +243,15 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
                   },
                 },
               });
+              return;
+            }
+
+            if (payload.status === 'discarded' && payload.trigger === 'manual') {
+              // Grabación manual sin voz: aviso una sola vez por carpeta.
+              if (!noVoiceToastedRef.current.has(payload.folderPath)) {
+                noVoiceToastedRef.current.add(payload.folderPath);
+                toast.info('Sin voz detectada en la grabación');
+              }
               return;
             }
 
