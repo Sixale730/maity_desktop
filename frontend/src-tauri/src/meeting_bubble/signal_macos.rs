@@ -11,19 +11,20 @@
 //! cada lectura del loop de 2 s. No hay fallback heurístico: sería volver a
 //! los falsos positivos del detector viejo.
 //!
-//! Navegadores (Chrome/Edge): el audio lo abre un proceso helper
-//! (`com.google.Chrome.helper…`), cuyo pid NO es el dueño de las ventanas. Por
-//! eso las ventanas se emparejan por el bundle id del DUEÑO de la ventana
-//! (`NSRunningApplication`), clasificado al mismo navegador, y no por pid. Los
-//! títulos salen de `CGWindowListCopyWindowInfo` (`kCGWindowName`); sin
-//! permiso de Grabación de pantalla llegan vacíos y eso cuenta como "no es
-//! reunión". Las ventanas se leen SOLO si hay un navegador con el mic.
+//! Navegadores (enmienda 2026-10-06, como Wispr Flow): cuentan por TÍTULO de
+//! ventana, usen o no el mic — así se detecta la sala de espera de Meet con el
+//! mic silenciado. Basta una ventana cuyo DUEÑO (bundle id vía
+//! `NSRunningApplication`) sea un navegador de la allow-list y cuyo título sea
+//! de reunión. Los títulos salen de `CGWindowListCopyWindowInfo`
+//! (`kCGWindowName`); sin permiso de Grabación de pantalla llegan vacíos y eso
+//! cuenta como "no es reunión". Las ventanas se leen en cada lectura; las apps
+//! de escritorio siguen por mic (`is_running_input`).
 //!
 //! La parte pura (todo menos `imp`) compila en cualquier plataforma bajo
 //! `test`; la lectura real es `#[cfg(target_os = "macos")]`.
 
 use crate::meeting_bubble::classify::{
-    classify_browser_title, classify_macos_bundle, Browser, MeetingApp, MicUser,
+    classify_browser_title, classify_macos_bundle, MeetingApp, MicUser,
 };
 use crate::meeting_bubble::tracker::{Source, SourceKind};
 
@@ -54,8 +55,9 @@ fn push_unique(out: &mut Vec<Source>, app: MeetingApp, kind: SourceKind) {
     }
 }
 
-/// Fuentes finales: apps de escritorio tal cual; un navegador solo si una
-/// ventana CUYO DUEÑO es ese mismo navegador tiene título de reunión.
+/// Fuentes finales: apps de escritorio con el mic tal cual; un navegador si
+/// una ventana CUYO DUEÑO es un navegador de la allow-list tiene título de
+/// reunión, aunque ese navegador no use el mic (enmienda 2026-10-06).
 pub fn resolve_sources(users: &[MicUser], windows: &[WindowInfo]) -> Vec<Source> {
     let mut out = Vec::new();
     for u in users {
@@ -63,26 +65,12 @@ pub fn resolve_sources(users: &[MicUser], windows: &[WindowInfo]) -> Vec<Source>
             push_unique(&mut out, *app, SourceKind::Desktop);
         }
     }
-    let browsers: Vec<Browser> = users
-        .iter()
-        .filter_map(|u| match u {
-            MicUser::Browser(b) => Some(*b),
-            MicUser::App(_) => None,
-        })
-        .collect();
-    if browsers.is_empty() {
-        return out;
-    }
     for w in windows {
         if w.title.trim().is_empty() {
             // Sin permiso de Grabación de pantalla: no es reunión.
             continue;
         }
-        let owner_is_mic_browser = matches!(
-            classify_macos_bundle(&w.owner_bundle),
-            Some(MicUser::Browser(b)) if browsers.contains(&b)
-        );
-        if !owner_is_mic_browser {
+        if !matches!(classify_macos_bundle(&w.owner_bundle), Some(MicUser::Browser(_))) {
             continue;
         }
         if let Some(app) = classify_browser_title(&w.title) {
@@ -92,21 +80,14 @@ pub fn resolve_sources(users: &[MicUser], windows: &[WindowInfo]) -> Vec<Source>
     out
 }
 
-/// Composición pura con lectura perezosa: las ventanas solo se leen si hay un
-/// navegador de la allow-list con el mic.
+/// Composición pura: las ventanas (señal de los navegadores) se leen siempre;
+/// los navegadores con el mic ya no deciden nada.
 pub fn sources_from<W>(bundle_ids: &[String], read_windows: W) -> Vec<Source>
 where
     W: FnOnce() -> Vec<WindowInfo>,
 {
     let users = mic_users(bundle_ids);
-    if users.is_empty() {
-        return Vec::new();
-    }
-    let windows = if users.iter().any(|u| matches!(u, MicUser::Browser(_))) {
-        read_windows()
-    } else {
-        Vec::new()
-    };
+    let windows = read_windows();
     resolve_sources(&users, &windows)
 }
 
@@ -256,6 +237,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meeting_bubble::classify::Browser;
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -274,15 +256,15 @@ mod tests {
 
     #[test]
     fn desktop_app_with_mic_is_source() {
-        let out = sources_from(&ids(&["us.zoom.xos"]), || panic!("no debe leer ventanas"));
+        let out = sources_from(&ids(&["us.zoom.xos"]), Vec::new);
         assert_eq!(out, vec![src(MeetingApp::Zoom, SourceKind::Desktop)]);
     }
 
     #[test]
-    fn non_allowlisted_and_self_are_ignored_without_reading_windows() {
+    fn non_allowlisted_and_self_are_ignored() {
         let out = sources_from(
             &ids(&["net.whatsapp.WhatsApp", "com.obsproject.obs-studio", "com.maity.ai", "com.apple.Safari"]),
-            || panic!("no debe leer ventanas"),
+            Vec::new,
         );
         assert!(out.is_empty());
     }
@@ -291,7 +273,7 @@ mod tests {
     fn duplicate_bundles_collapse() {
         let out = sources_from(
             &ids(&["com.microsoft.teams2", "com.microsoft.teams2", "com.microsoft.teams"]),
-            || panic!("no debe leer ventanas"),
+            Vec::new,
         );
         assert_eq!(out, vec![src(MeetingApp::Teams, SourceKind::Desktop)]);
     }
@@ -306,6 +288,19 @@ mod tests {
             ]
         });
         assert_eq!(out, vec![src(MeetingApp::GoogleMeet, SourceKind::Browser)]);
+    }
+
+    #[test]
+    fn meet_lobby_without_mic_counts() {
+        // Sala de espera de Meet con el mic silenciado: ningún proceso con input.
+        let out = sources_from(&[], || vec![win("com.operasoftware.OperaGX", "Meet: fre-nnqe-mkr")]);
+        assert_eq!(out, vec![src(MeetingApp::GoogleMeet, SourceKind::Browser)]);
+    }
+
+    #[test]
+    fn meet_home_page_is_not_meeting() {
+        let out = sources_from(&[], || vec![win("com.google.Chrome", "Google Meet")]);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -325,18 +320,21 @@ mod tests {
     }
 
     #[test]
-    fn meeting_window_of_other_browser_does_not_count() {
-        // Chrome con el mic, pero el título de reunión es de una ventana de Edge.
+    fn meeting_window_of_any_allowed_browser_counts() {
+        // Chrome con el mic, pero la reunión está en Edge: cuenta igual.
         let out = sources_from(&ids(&["com.google.Chrome"]), || {
             vec![win("com.microsoft.edgemac", "Standup | Microsoft Teams")]
         });
-        assert!(out.is_empty());
+        assert_eq!(out, vec![src(MeetingApp::TeamsWeb, SourceKind::Browser)]);
     }
 
     #[test]
     fn meeting_window_of_non_allowlisted_owner_does_not_count() {
         let out = sources_from(&ids(&["com.google.Chrome"]), || {
-            vec![win("com.apple.Safari", "Meet - abc-defg-hij")]
+            vec![
+                win("com.apple.Safari", "Meet - abc-defg-hij"),
+                win("com.apple.TextEdit", "Meet: abc-defg-hij"),
+            ]
         });
         assert!(out.is_empty());
     }
@@ -346,8 +344,8 @@ mod tests {
         let out = sources_from(&ids(&["com.google.Chrome", "us.zoom.xos"]), || {
             vec![
                 win("com.google.Chrome", "Zoom Meeting"),
-                win("com.google.Chrome", "Meet - a"),
-                win("com.google.Chrome", "Google Meet"),
+                win("com.google.Chrome", "Meet: abc-defg-hij"),
+                win("com.google.Chrome", "Meet: xyz-wxyz-xyz"),
             ]
         });
         assert_eq!(
