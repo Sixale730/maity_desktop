@@ -23,8 +23,8 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -35,17 +35,16 @@ use crate::database::repositories::batch_queue::BatchQueueRepository;
 use crate::logging::telemetry::status::TelemetryStatus;
 use crate::logging::mem_sampler::{self, PressureLevel};
 
+use super::remote_config::{self, BatchMode, EffectiveTuning};
 use super::transcriber::transcribe_folder;
 
-/// Headroom exigido para CARGAR Parakeet y transcribir: el pico transitorio de
-/// carga ronda 1.3 GB (auditoría #02/#22) más margen. **Calibrar con la
-/// medición F0c** (ciclo login→logout en máquina de 5-6 GB).
-pub(crate) const BATCH_HEADROOM_MB: u64 = 1800;
-/// Con el modelo YA residente no hay pico de carga: solo el working set de la
-/// inferencia por chunks.
-pub(crate) const BATCH_HEADROOM_WARM_MB: u64 = 400;
-/// Por encima de esto la máquina está para el usuario, no para transcribir.
-const CPU_MAX_PCT: f32 = 80.0;
+// Los pisos de memoria y el tope de CPU ya NO son constantes de este módulo
+// (hotfix 0.2.64): viven en `remote_config::EffectiveTuning` — defaults
+// compilados = la garantía (`floor_mb` 512, `footprint_mb` 900,
+// `away_floor_mb` 900, `cpu_max_pct` 80), afinables por `desktop_batch_tuning`.
+// El antiguo `BATCH_HEADROOM_MB = 1800` asumía un pico de ~1.3 GB que no
+// apareció al medir (740 MB cargado, 865 MB al inferir).
+
 /// Reintentos por job antes de `failed` (el audio queda en disco).
 const MAX_ATTEMPTS: i64 = 5;
 /// Pista libre al arranque: `autoRecoverAll` y la init de motores van primero
@@ -55,9 +54,14 @@ const STARTUP_DELAY: Duration = Duration::from_secs(120);
 const RETRY_TICK: Duration = Duration::from_secs(5 * 60);
 
 static NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
-/// Modo drenaje: procesar FIFO hasta vaciar ignorando el gate (salvo
-/// `Critical`). Lo piden el cierre de jornada (F3) y el arranque con backlog.
+/// Modo drenaje: procesar hasta vaciar con el gate RELAJADO (tolera presión
+/// `Elevated`), nunca sin gate: el piso de memoria, la CPU, `Critical` y la
+/// espera al arrancar/reanudar siguen difiriendo (invariante "el drenaje solo
+/// relaja", test `drain_solo_relaja`). Lo piden el cierre de jornada (F3) y el
+/// arranque con backlog.
 static DRAIN: AtomicBool = AtomicBool::new(false);
+/// Instante en que arrancó `run()`: base de la espera `startup_wait_s`.
+static PLANNER_STARTED: OnceLock<Instant> = OnceLock::new();
 /// Latch del evento `stt.batch_deferred`: una fila por episodio de deferral
 /// (misma razón consecutiva no re-emite), no una por tick.
 static DEFER_LATCH: Mutex<Option<&'static str>> = Mutex::new(None);
@@ -80,10 +84,14 @@ pub fn request_drain() {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GateInputs {
     pub pressure: PressureLevel,
-    /// `None` antes del primer tick del sampler (fail-open).
+    /// `None` antes del primer tick del sampler: fail-open con RAM ≥
+    /// `low_ram_gb`; con menos, `Defer("no_sample")`.
     pub sys_avail_mb: Option<u64>,
+    /// CPU del SISTEMA (0-100), incluida la de Maity.
     pub cpu_pct: Option<f32>,
-    /// Con el modelo residente el headroom exigido baja (no hay pico de carga).
+    /// CPU de Maity normalizada ×nb_cpus (100 % = UN core; `MemSample`).
+    pub proc_cpu_pct: Option<f32>,
+    /// Con el modelo residente el piso exigido baja (no hay pico de carga).
     pub model_loaded: bool,
     /// Fase de grabación distinta de `Idle`.
     pub recording_active: bool,
@@ -91,8 +99,25 @@ pub(crate) struct GateInputs {
     pub recording_uses_stt: bool,
     pub drain: bool,
     /// La persona no está frente a la PC (`presence::user_away`): sin entrada ni
-    /// voz ≥10 min. Con esto la presión `Elevated` y el headroom no difieren.
+    /// voz ≥10 min. Elige la rama `Away` (piso propio, tolera `Elevated`).
     pub user_away: bool,
+    /// RAM total de la PC (`HardwareProfile.memory_gb`). Decide la espera al
+    /// arrancar y el trato de "sin muestra" (no el tier: con CUDA, 8 GB es
+    /// `Medium`).
+    pub memory_gb: u8,
+    /// Hilos LÓGICOS (`HardwareProfile.cpu_cores`): normaliza `proc_cpu_pct`.
+    pub cpu_cores: u8,
+    /// Desde que arrancó el planner.
+    pub since_start: Duration,
+    /// Desde la última reanudación del SO (`lifecycle::since_last_resume`).
+    pub since_resume: Option<Duration>,
+    /// Edad de la muestra del sampler (s).
+    pub sample_age_s: Option<u64>,
+    /// El job es de una grabación manual (alguien la espera).
+    pub trigger_manual: bool,
+    pub tuning: EffectiveTuning,
+    /// Modo por persona (RPC); `None` = manda `tuning.mode`.
+    pub person_mode: Option<BatchMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,50 +127,152 @@ pub(crate) enum GateDecision {
     Defer(&'static str),
 }
 
-pub(crate) fn required_headroom_mb(model_loaded: bool) -> u64 {
-    if model_loaded {
-        BATCH_HEADROOM_WARM_MB
-    } else {
-        BATCH_HEADROOM_MB
+/// Rama del gate que rige el job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateBranch {
+    /// Persona presente, sin drenaje: el gate más estricto.
+    Normal,
+    /// Persona ausente (y el modo no es `Off`): piso relajado
+    /// `away_floor_mb`, tolera `Elevated`; el job aborta si la persona vuelve.
+    Away,
+    /// Drenaje (fin de jornada / backlog al arranque): mismo piso que
+    /// `Normal`, tolera `Elevated`.
+    Drain,
+}
+
+impl GateBranch {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            GateBranch::Normal => "normal",
+            GateBranch::Away => "away",
+            GateBranch::Drain => "drain",
+        }
     }
 }
 
-/// Decisión de tomar (o no) el siguiente job.
+/// Modo efectivo: el de la persona manda sobre el del tier.
+fn effective_mode(i: &GateInputs) -> BatchMode {
+    i.person_mode.unwrap_or(i.tuning.mode)
+}
+
+/// Pura. `Away` si la persona no está (y el modo no es `Off`); si no `Drain`
+/// si hay drenaje; si no `Normal`.
+pub(crate) fn branch(i: &GateInputs) -> GateBranch {
+    if i.user_away && effective_mode(i) != BatchMode::Off {
+        GateBranch::Away
+    } else if i.drain {
+        GateBranch::Drain
+    } else {
+        GateBranch::Normal
+    }
+}
+
+/// Pura. CPU del sistema SIN la de Maity: `cpu_pct − proc_cpu_pct / cpu_cores`
+/// (saturando en 0). Así el propio lote no se difiere a sí mismo a media
+/// pasada. `None` sin muestra de CPU del sistema.
+pub(crate) fn effective_cpu_pct(i: &GateInputs) -> Option<f32> {
+    let sys = i.cpu_pct?;
+    let own = i.proc_cpu_pct.unwrap_or(0.0).max(0.0) / f32::from(i.cpu_cores.max(1));
+    Some((sys - own).max(0.0))
+}
+
+/// Pura. Piso de memoria de la rama: `Normal`/`Drain` exigen `footprint_mb +
+/// floor_mb` en frío (1412 con los defaults) y `floor_mb` (512) con el modelo
+/// residente; `Away` exige `away_floor_mb` (900). Devuelve `(piso, razón)`.
+pub(crate) fn memory_floor(i: &GateInputs, b: GateBranch) -> (u64, &'static str) {
+    let t = &i.tuning;
+    match b {
+        GateBranch::Away => (t.away_floor_mb, "away_floor"),
+        GateBranch::Normal | GateBranch::Drain => {
+            if i.model_loaded {
+                (t.floor_mb, "floor")
+            } else {
+                (t.footprint_mb.saturating_add(t.floor_mb), "floor")
+            }
+        }
+    }
+}
+
+/// Decisión de tomar (o no) el siguiente job. Política PURA (hotfix 0.2.64,
+/// AC-2), en este orden:
 ///
-/// - Con una grabación STREAMING activa siempre difiere (el motor y la máquina
-///   son de la grabación en vivo) — también en drain.
-/// - En drain solo `Critical` difiere: el objetivo es vaciar la cola.
-/// - Normal: presión `Normal`, headroom suficiente y CPU < 80 %.
-/// - `None` en avail/cpu = sin datos del sampler todavía → fail-open (coherente
-///   con `pressure_level()`, que devuelve `Normal` antes del primer tick).
-/// - Persona ausente (`user_away`): la presión `Elevated` y el headroom dejan de
-///   diferir — el pico de ~4 min cae cuando nadie usa la máquina. Es lo que deja
-///   transcribir durante el día en las de 8 GB, que viven en `Elevated`.
-///   `Critical` y el CPU siguen difiriendo.
+/// 1. Grabación STREAMING activa ⇒ `streaming_active`, en toda rama.
+/// 2. Modo efectivo (`person_mode` ← `tuning.mode`): `Off` ⇒ `mode_off` para
+///    todo, manuales incluidos; `AwayOnly` ⇒ `mode_away_only` fuera de la rama
+///    `Away`, salvo manuales.
+/// 3. RAM < `low_ram_gb` (12) y job NO manual: `startup_wait` si el planner
+///    arrancó o el SO reanudó hace < `startup_wait_s`; `no_sample` sin muestra
+///    de memoria; `stale_sample` con muestra más vieja que `stale_sample_s`.
+///    Con RAM ≥ 12 GB, sin muestra sigue siendo fail-open.
+/// 4. Presión: `Critical` difiere en toda rama; `Elevated` solo en `Normal`.
+/// 5. Piso de memoria de la rama (`memory_floor`): `floor` / `away_floor`.
+///    Los manuales siguen el piso de su rama.
+/// 6. CPU sin la propia (`effective_cpu_pct`) > `cpu_max_pct` ⇒ `cpu`, en
+///    TODA rama (drenaje incluido).
+///
+/// Invariante: con la persona presente, si `Normal` deja pasar, `Drain`
+/// también ("el drenaje solo relaja, nunca endurece").
 pub(crate) fn gate(i: &GateInputs) -> GateDecision {
     if i.recording_active && i.recording_uses_stt {
         return GateDecision::Defer("streaming_active");
     }
-    if i.drain {
-        if i.pressure >= PressureLevel::Critical {
-            return GateDecision::Defer("pressure");
+    let b = branch(i);
+    match effective_mode(i) {
+        BatchMode::Off => return GateDecision::Defer("mode_off"),
+        BatchMode::AwayOnly if b != GateBranch::Away && !i.trigger_manual => {
+            return GateDecision::Defer("mode_away_only");
         }
-        return GateDecision::Go;
+        _ => {}
     }
-    if i.pressure >= PressureLevel::Critical || (i.pressure > PressureLevel::Normal && !i.user_away) {
+    let t = &i.tuning;
+    if i.memory_gb < t.low_ram_gb && !i.trigger_manual {
+        let wait = Duration::from_secs(t.startup_wait_s);
+        if i.since_start < wait || i.since_resume.is_some_and(|d| d < wait) {
+            return GateDecision::Defer("startup_wait");
+        }
+        if i.sys_avail_mb.is_none() {
+            return GateDecision::Defer("no_sample");
+        }
+        if i.sample_age_s.is_some_and(|age| age > t.stale_sample_s) {
+            return GateDecision::Defer("stale_sample");
+        }
+    }
+    if i.pressure >= PressureLevel::Critical
+        || (i.pressure > PressureLevel::Normal && b == GateBranch::Normal)
+    {
         return GateDecision::Defer("pressure");
     }
     if let Some(avail) = i.sys_avail_mb {
-        if avail < required_headroom_mb(i.model_loaded) && !i.user_away {
-            return GateDecision::Defer("headroom");
+        let (floor, reason) = memory_floor(i, b);
+        if avail < floor {
+            return GateDecision::Defer(reason);
         }
     }
-    if let Some(cpu) = i.cpu_pct {
-        if cpu > CPU_MAX_PCT {
+    if let Some(cpu) = effective_cpu_pct(i) {
+        if cpu > t.cpu_max_pct {
             return GateDecision::Defer("cpu");
         }
     }
     GateDecision::Go
+}
+
+/// Qué hacer al diferir (AC-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeferActions {
+    /// Apagar el drenaje: `Critical` en pleno drenaje o espera al
+    /// arrancar/reanudar (el tick de 5 min lo retoma con el gate normal).
+    pub clear_drain: bool,
+    /// Soltar el modelo residente: diferir con el modelo cargado lo dejaba
+    /// ocupando ~740 MB toda la jornada en las PCs que difieren por memoria.
+    pub unload_model: bool,
+}
+
+/// Pura. Acciones de la rama `Defer` de `process_queue`.
+pub(crate) fn defer_actions(reason: &str, drain: bool, model_loaded: bool) -> DeferActions {
+    DeferActions {
+        clear_drain: drain && (reason == "pressure" || reason == "startup_wait"),
+        unload_model: model_loaded,
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -220,9 +347,23 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
+/// Reintentos cortos si el pool de SQLite aún no está al arrancar.
+const STARTUP_POOL_RETRIES: u32 = 10;
+const STARTUP_POOL_RETRY_DELAY: Duration = Duration::from_secs(3);
+
 async fn run<R: Runtime>(app: AppHandle<R>) {
-    tokio::time::sleep(STARTUP_DELAY).await;
+    let _ = PLANNER_STARTED.set(Instant::now());
+    // Recuperación ANTES de la pista libre (hotfix 0.2.64): un `processing`
+    // abandonado debe dejar de bloquear la actualización de la Store
+    // (`store_update.rs::may_apply` rehúsa con `batch_processing`) desde el
+    // primer segundo, no a los 120 s — y cuenta intento, así un job que tumba
+    // la app termina en `failed` en vez de repetirse en cada arranque.
     startup_recovery(&app).await;
+    tokio::time::sleep(STARTUP_DELAY).await;
+    // El drenaje por backlog se pide igual que antes (tras la pista libre, con
+    // la sesión ya restaurada), pero queda SUJETO al gate: en RAM < 12 GB la
+    // espera `startup_wait` lo difiere y lo apaga (`defer_actions`).
+    request_drain_if_backlog(&app).await;
     loop {
         tokio::select! {
             _ = NOTIFY.notified() => {}
@@ -249,25 +390,42 @@ async fn current_user<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     state.current_user_id().await
 }
 
-/// Arranque: `processing` abandonado → `pending` (SOLO aquí: en régimen un
-/// `processing` es el job en vuelo de esta misma task), pasada de huérfanos
-/// (`recover_orphans`, que además se repite en cada despertar del loop) y,
-/// con backlog pendiente, drain.
+/// Arranque: `processing` abandonado → `pending` contando UN intento (o
+/// `failed` al agotar `MAX_ATTEMPTS`; SOLO aquí: en régimen un `processing` es
+/// el job en vuelo de esta misma task) y pasada de huérfanos
+/// (`recover_orphans`, que además se repite en cada despertar del loop). Corre
+/// ANTES de `STARTUP_DELAY`; si el pool aún no existe reintenta
+/// `STARTUP_POOL_RETRIES` veces cada `STARTUP_POOL_RETRY_DELAY`.
 async fn startup_recovery<R: Runtime>(app: &AppHandle<R>) {
-    let Some(pool) = db_pool(app) else {
+    let mut pool = db_pool(app);
+    let mut tries = 0;
+    while pool.is_none() && tries < STARTUP_POOL_RETRIES {
+        tries += 1;
+        tokio::time::sleep(STARTUP_POOL_RETRY_DELAY).await;
+        pool = db_pool(app);
+    }
+    let Some(pool) = pool else {
+        // La pasada de huérfanos se repite en cada despertar del loop.
         warn!("[batch-planner] AppState no disponible al arranque; sin recuperación");
         return;
     };
 
-    match BatchQueueRepository::reset_processing(&pool).await {
+    match BatchQueueRepository::reset_processing_counting(&pool, MAX_ATTEMPTS).await {
         Ok(0) => {}
-        Ok(n) => info!("[batch-planner] {} job(s) 'processing' abandonados → pending", n),
-        Err(e) => warn!("[batch-planner] reset_processing falló: {}", e),
+        Ok(n) => info!(
+            "[batch-planner] {} job(s) 'processing' abandonados → pending/failed (intento contado, 'interrupted')",
+            n
+        ),
+        Err(e) => warn!("[batch-planner] reset_processing_counting falló: {}", e),
     }
 
     recover_orphans(&pool).await;
+}
 
-    // Backlog al arranque (pendientes diferidos de la sesión anterior): drenar.
+/// Backlog al arranque (pendientes diferidos de la sesión anterior): pide
+/// drenaje. El gate decide si de verdad corre (`startup_wait` en RAM < 12 GB).
+async fn request_drain_if_backlog<R: Runtime>(app: &AppHandle<R>) {
+    let Some(pool) = db_pool(app) else { return };
     if let Some(user) = current_user(app).await {
         match BatchQueueRepository::pending_count(&pool, &user).await {
             Ok(n) if n > 0 => {
@@ -391,31 +549,38 @@ async fn recover_orphan(pool: &sqlx::SqlitePool, job: &crate::database::models::
     }
 }
 
-async fn collect_gate_inputs() -> GateInputs {
+async fn collect_gate_inputs(trigger_manual: bool) -> GateInputs {
+    let hw = crate::audio::hardware_detector::HardwareProfile::detect();
+    // UNA lectura del sampler: avail, CPU y edad salen de la misma muestra.
+    let sample = mem_sampler::last_sample();
+    let recording_active = recording_phase::current_phase() != RecordingPhase::Idle;
     GateInputs {
         pressure: mem_sampler::pressure_level(),
-        sys_avail_mb: mem_sampler::last_sys_avail_mb(),
-        cpu_pct: mem_sampler::last_cpu_pct(),
+        sys_avail_mb: sample.as_ref().map(|(s, _)| s.sys_avail_mb),
+        cpu_pct: sample.as_ref().map(|(s, _)| s.cpu_pct),
+        proc_cpu_pct: sample.as_ref().map(|(s, _)| s.proc_cpu_pct),
         model_loaded: crate::audio::transcription::engine::any_local_engine_loaded().await,
-        recording_active: recording_phase::current_phase() != RecordingPhase::Idle,
+        recording_active,
         recording_uses_stt: crate::audio::transcription::engine::active_recording_uses_stt(),
         drain: DRAIN.load(Ordering::SeqCst),
-        user_away: super::presence::user_away(),
+        user_away: super::presence::user_away(recording_active),
+        memory_gb: hw.memory_gb,
+        cpu_cores: hw.cpu_cores,
+        // Sin `PLANNER_STARTED` (no debería pasar: lo fija `run`) cuenta como
+        // recién arrancado: conservador.
+        since_start: PLANNER_STARTED.get().map(|t| t.elapsed()).unwrap_or_default(),
+        since_resume: crate::logging::telemetry::lifecycle::since_last_resume(),
+        sample_age_s: sample.as_ref().map(|(_, age)| *age),
+        trigger_manual,
+        tuning: remote_config::current(),
+        person_mode: remote_config::person_mode(),
     }
 }
 
-/// Qué rama del gate dejó pasar el job (telemetría de `stt.batch_job`).
+/// Qué rama del gate rige el job (telemetría de `stt.batch_job`):
+/// `normal|away|drain`, el nombre de `branch(i)`.
 pub(crate) fn gate_path(i: &GateInputs) -> &'static str {
-    if i.drain {
-        "drain"
-    } else if i.user_away
-        && (i.pressure > PressureLevel::Normal
-            || i.sys_avail_mb.is_some_and(|a| a < required_headroom_mb(i.model_loaded)))
-    {
-        "away"
-    } else {
-        "normal"
-    }
+    branch(i).as_str()
 }
 
 /// Procesa jobs hasta vaciar la cola o hasta que el gate difiera.
@@ -441,14 +606,24 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
             }
         };
 
-        let inputs = collect_gate_inputs().await;
+        let inputs = collect_gate_inputs(job.trigger_kind == "manual").await;
         match gate(&inputs) {
             GateDecision::Defer(reason) => {
                 emit_deferred_latched(app, reason, inputs.pressure).await;
-                if reason == "pressure" && inputs.drain {
-                    // Critical en pleno drain: soltar el modo drenaje, el
-                    // tick de 5 min lo retomará cuando la presión baje.
+                let actions = defer_actions(reason, inputs.drain, inputs.model_loaded);
+                if actions.clear_drain {
+                    // Critical o espera al arrancar/reanudar en pleno drain:
+                    // soltar el modo drenaje; el tick de 5 min lo retoma con
+                    // el gate normal.
                     DRAIN.store(false, Ordering::SeqCst);
+                }
+                if actions.unload_model {
+                    // Diferir NUNCA deja el modelo cargado (antes quedaba
+                    // residente toda la jornada en las PCs que difieren).
+                    // `unload_stt` rehúsa solo si hay streaming o un lease.
+                    let outcome =
+                        crate::audio::transcription::engine::unload_stt(app, "batch_deferred").await;
+                    info!("[batch-planner] diferido ({}), unload: {:?}", reason, outcome);
                 }
                 return;
             }
@@ -712,94 +887,274 @@ fn clear_defer_latch() {
 mod tests {
     use super::*;
 
+    const MIN: Duration = Duration::from_secs(60);
+
+    /// PC de 16 GB, libre, planner arrancado hace una hora, defaults compilados.
     fn libre() -> GateInputs {
         GateInputs {
             pressure: PressureLevel::Normal,
             sys_avail_mb: Some(4000),
             cpu_pct: Some(20.0),
+            proc_cpu_pct: Some(0.0),
             model_loaded: false,
             recording_active: false,
             recording_uses_stt: true,
             drain: false,
             user_away: false,
+            memory_gb: 16,
+            cpu_cores: 8,
+            since_start: 60 * MIN,
+            since_resume: None,
+            sample_age_s: Some(10),
+            trigger_manual: false,
+            tuning: EffectiveTuning::default(),
+            person_mode: None,
         }
     }
 
     /// Laptop de 8 GB del piloto: ~700 MB libres, presión Elevated sostenida.
     fn ocho_gb() -> GateInputs {
-        GateInputs { pressure: PressureLevel::Elevated, sys_avail_mb: Some(700), ..libre() }
+        GateInputs {
+            memory_gb: 8,
+            pressure: PressureLevel::Elevated,
+            sys_avail_mb: Some(700),
+            ..libre()
+        }
+    }
+
+    fn modo(m: BatchMode) -> EffectiveTuning {
+        EffectiveTuning { mode: m, ..EffectiveTuning::default() }
     }
 
     #[test]
     fn gate_tabla() {
         use GateDecision::*;
-        let casos: [(&str, GateInputs, GateDecision); 20] = [
-            ("8 GB con la persona presente difiere", ocho_gb(), Defer("pressure")),
+        let n = PressureLevel::Normal;
+        let casos: Vec<(&str, GateInputs, GateDecision)> = vec![
+            // ── 8 GB: la garantía ──
+            ("8 GB presente con Elevated difiere", ocho_gb(), Defer("pressure")),
             (
-                "8 GB con la persona ausente transcribe",
-                GateInputs { user_away: true, ..ocho_gb() },
+                "8 GB presente con presión Normal difiere por piso (700 < 1412)",
+                GateInputs { pressure: n, ..ocho_gb() },
+                Defer("floor"),
+            ),
+            (
+                "8 GB ausente con 950 MB pasa por away (tolera Elevated)",
+                GateInputs { user_away: true, sys_avail_mb: Some(950), ..ocho_gb() },
                 Go,
             ),
             (
-                "ausente NO ignora Critical",
-                GateInputs { user_away: true, pressure: PressureLevel::Critical, ..ocho_gb() },
+                "8 GB ausente con 850 MB difiere por away_floor",
+                GateInputs { user_away: true, sys_avail_mb: Some(850), ..ocho_gb() },
+                Defer("away_floor"),
+            ),
+            (
+                "ausente con Critical difiere por presión",
+                GateInputs {
+                    user_away: true,
+                    sys_avail_mb: Some(950),
+                    pressure: PressureLevel::Critical,
+                    ..ocho_gb()
+                },
                 Defer("pressure"),
             ),
             (
-                "ausente con presión Normal ignora el headroom",
-                GateInputs { user_away: true, sys_avail_mb: Some(1200), ..libre() },
+                "ausente NO ignora la CPU",
+                GateInputs { user_away: true, sys_avail_mb: Some(950), cpu_pct: Some(90.0), ..ocho_gb() },
+                Defer("cpu"),
+            ),
+            // ── Drenaje: relaja Elevated, nada más ──
+            (
+                "drain con Elevated pasa",
+                GateInputs { drain: true, pressure: PressureLevel::Elevated, ..libre() },
                 Go,
             ),
             (
-                "ausente NO ignora el CPU",
-                GateInputs { user_away: true, cpu_pct: Some(90.0), ..ocho_gb() },
+                "drain con 700 MB difiere por piso (ya no ignora memoria)",
+                GateInputs { drain: true, sys_avail_mb: Some(700), ..libre() },
+                Defer("floor"),
+            ),
+            (
+                "drain con CPU 90 difiere",
+                GateInputs { drain: true, cpu_pct: Some(90.0), ..libre() },
                 Defer("cpu"),
             ),
             (
-                "ausente con streaming activo difiere igual",
+                "drain NO ignora Critical",
+                GateInputs { drain: true, pressure: PressureLevel::Critical, ..libre() },
+                Defer("pressure"),
+            ),
+            // ── CPU sin la propia ──
+            (
+                "CPU 85 con Maity al 400 % en 8 núcleos: efectiva 35, pasa",
+                GateInputs { cpu_pct: Some(85.0), proc_cpu_pct: Some(400.0), ..libre() },
+                Go,
+            ),
+            (
+                "CPU 85 sin carga propia difiere",
+                GateInputs { cpu_pct: Some(85.0), proc_cpu_pct: Some(0.0), ..libre() },
+                Defer("cpu"),
+            ),
+            (
+                "CPU 85 sin dato de CPU propia difiere",
+                GateInputs { cpu_pct: Some(85.0), proc_cpu_pct: None, ..libre() },
+                Defer("cpu"),
+            ),
+            // ── Espera al arrancar / reanudar (RAM < 12 GB) ──
+            (
+                "8 GB a los 5 min del arranque difiere por startup_wait",
+                GateInputs { since_start: 5 * MIN, pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+                Defer("startup_wait"),
+            ),
+            (
+                "8 GB a los 11 min del arranque pasa",
+                GateInputs { since_start: 11 * MIN, pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+                Go,
+            ),
+            (
+                "8 GB a los 3 min de reanudar difiere por startup_wait",
+                GateInputs { since_resume: Some(3 * MIN), pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+                Defer("startup_wait"),
+            ),
+            (
+                "8 GB a los 11 min de reanudar pasa",
+                GateInputs { since_resume: Some(11 * MIN), pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+                Go,
+            ),
+            (
+                "16 GB recién arrancado no espera",
+                GateInputs { since_start: MIN, since_resume: Some(MIN), ..libre() },
+                Go,
+            ),
+            (
+                "manual exento de la espera",
                 GateInputs {
-                    user_away: true,
-                    recording_active: true,
-                    recording_uses_stt: true,
+                    trigger_manual: true,
+                    since_start: 5 * MIN,
+                    pressure: n,
+                    sys_avail_mb: Some(2000),
                     ..ocho_gb()
                 },
-                Defer("streaming_active"),
+                Go,
             ),
+            (
+                "manual exento de la espera pero NO del piso",
+                GateInputs { trigger_manual: true, since_start: 5 * MIN, pressure: n, ..ocho_gb() },
+                Defer("floor"),
+            ),
+            // ── Muestra de memoria ──
+            (
+                "8 GB sin muestra difiere por no_sample",
+                GateInputs {
+                    sys_avail_mb: None,
+                    cpu_pct: None,
+                    proc_cpu_pct: None,
+                    sample_age_s: None,
+                    pressure: n,
+                    ..ocho_gb()
+                },
+                Defer("no_sample"),
+            ),
+            (
+                "16 GB sin muestra: fail-open",
+                GateInputs { sys_avail_mb: None, cpu_pct: None, proc_cpu_pct: None, sample_age_s: None, ..libre() },
+                Go,
+            ),
+            (
+                "8 GB con muestra de 300 s difiere por stale_sample",
+                GateInputs { sample_age_s: Some(300), pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+                Defer("stale_sample"),
+            ),
+            (
+                "16 GB con muestra de 300 s pasa",
+                GateInputs { sample_age_s: Some(300), ..libre() },
+                Go,
+            ),
+            // ── Modo (tier o persona) ──
+            ("mode_off difiere", GateInputs { tuning: modo(BatchMode::Off), ..libre() }, Defer("mode_off")),
+            (
+                "mode_off difiere hasta manuales",
+                GateInputs { tuning: modo(BatchMode::Off), trigger_manual: true, ..libre() },
+                Defer("mode_off"),
+            ),
+            (
+                "mode_off difiere también ausente",
+                GateInputs { tuning: modo(BatchMode::Off), user_away: true, ..libre() },
+                Defer("mode_off"),
+            ),
+            (
+                "persona Off manda sobre tier Normal",
+                GateInputs { person_mode: Some(BatchMode::Off), ..libre() },
+                Defer("mode_off"),
+            ),
+            (
+                "persona Normal manda sobre tier Off",
+                GateInputs { tuning: modo(BatchMode::Off), person_mode: Some(BatchMode::Normal), ..libre() },
+                Go,
+            ),
+            (
+                "away_only presente difiere",
+                GateInputs { tuning: modo(BatchMode::AwayOnly), ..libre() },
+                Defer("mode_away_only"),
+            ),
+            (
+                "away_only en drenaje con la persona presente difiere",
+                GateInputs { tuning: modo(BatchMode::AwayOnly), drain: true, ..libre() },
+                Defer("mode_away_only"),
+            ),
+            (
+                "away_only ausente pasa",
+                GateInputs { tuning: modo(BatchMode::AwayOnly), user_away: true, ..libre() },
+                Go,
+            ),
+            (
+                "away_only manual presente pasa",
+                GateInputs { tuning: modo(BatchMode::AwayOnly), trigger_manual: true, ..libre() },
+                Go,
+            ),
+            // ── Piso con 16 GB ──
+            ("16 GB con 1500 MB en frío pasa", GateInputs { sys_avail_mb: Some(1500), ..libre() }, Go),
+            ("piso exacto 1412 en frío pasa", GateInputs { sys_avail_mb: Some(1412), ..libre() }, Go),
+            (
+                "16 GB con 1300 MB en frío difiere por piso",
+                GateInputs { sys_avail_mb: Some(1300), ..libre() },
+                Defer("floor"),
+            ),
+            (
+                "modelo residente con 600 MB pasa",
+                GateInputs { sys_avail_mb: Some(600), model_loaded: true, ..libre() },
+                Go,
+            ),
+            (
+                "modelo residente con 400 MB difiere por piso",
+                GateInputs { sys_avail_mb: Some(400), model_loaded: true, ..libre() },
+                Defer("floor"),
+            ),
+            // ── Presión y grabación ──
             ("máquina libre", libre(), Go),
             (
-                "presión Elevated difiere",
+                "Elevated presente difiere",
                 GateInputs { pressure: PressureLevel::Elevated, ..libre() },
                 Defer("pressure"),
             ),
             (
-                "presión Critical difiere",
+                "Critical difiere",
                 GateInputs { pressure: PressureLevel::Critical, ..libre() },
                 Defer("pressure"),
             ),
             (
-                "headroom insuficiente sin modelo (1.7 GB < 1800)",
-                GateInputs { sys_avail_mb: Some(1700), ..libre() },
-                Defer("headroom"),
-            ),
-            (
-                "1.7 GB alcanza con el modelo YA residente",
-                GateInputs { sys_avail_mb: Some(1700), model_loaded: true, ..libre() },
-                Go,
-            ),
-            (
-                "ni 300 MB con modelo residente",
-                GateInputs { sys_avail_mb: Some(300), model_loaded: true, ..libre() },
-                Defer("headroom"),
-            ),
-            ("CPU 90 % difiere", GateInputs { cpu_pct: Some(90.0), ..libre() }, Defer("cpu")),
-            (
-                "sin datos del sampler: fail-open",
-                GateInputs { sys_avail_mb: None, cpu_pct: None, ..libre() },
-                Go,
-            ),
-            (
-                "grabación streaming activa SIEMPRE difiere",
+                "streaming activo difiere (normal)",
                 GateInputs { recording_active: true, recording_uses_stt: true, ..libre() },
+                Defer("streaming_active"),
+            ),
+            (
+                "streaming activo difiere (ausente)",
+                GateInputs { recording_active: true, recording_uses_stt: true, user_away: true, ..libre() },
+                Defer("streaming_active"),
+            ),
+            (
+                "streaming activo difiere (drain)",
+                GateInputs { recording_active: true, recording_uses_stt: true, drain: true, ..libre() },
                 Defer("streaming_active"),
             ),
             (
@@ -807,55 +1162,143 @@ mod tests {
                 GateInputs { recording_active: true, recording_uses_stt: false, ..libre() },
                 Go,
             ),
-            (
-                "drain ignora headroom y CPU",
-                GateInputs {
-                    drain: true,
-                    sys_avail_mb: Some(500),
-                    cpu_pct: Some(95.0),
-                    ..libre()
-                },
-                Go,
-            ),
-            (
-                "drain ignora Elevated",
-                GateInputs { drain: true, pressure: PressureLevel::Elevated, ..libre() },
-                Go,
-            ),
-            (
-                "drain NO ignora Critical",
-                GateInputs { drain: true, pressure: PressureLevel::Critical, ..libre() },
-                Defer("pressure"),
-            ),
-            (
-                "drain con streaming activo difiere igual",
-                GateInputs {
-                    drain: true,
-                    recording_active: true,
-                    recording_uses_stt: true,
-                    ..libre()
-                },
-                Defer("streaming_active"),
-            ),
         ];
+        assert!(casos.len() >= 24);
         for (nombre, inputs, esperado) in casos {
             assert_eq!(gate(&inputs), esperado, "{}", nombre);
         }
     }
 
+    /// AC-2.7: con la persona presente, si `Normal` deja pasar, `Drain` también.
     #[test]
-    fn gate_path_distingue_la_rama_que_dejo_pasar() {
-        assert_eq!(gate_path(&libre()), "normal");
-        assert_eq!(gate_path(&GateInputs { user_away: true, ..libre() }), "normal", "máquina libre: no fue por ausencia");
-        assert_eq!(gate_path(&GateInputs { user_away: true, ..ocho_gb() }), "away");
-        assert_eq!(gate_path(&GateInputs { drain: true, user_away: true, ..ocho_gb() }), "drain");
+    fn drain_solo_relaja() {
+        let n = PressureLevel::Normal;
+        let tabla: Vec<GateInputs> = vec![
+            libre(),
+            GateInputs { pressure: n, ..ocho_gb() },
+            GateInputs { pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+            GateInputs { sys_avail_mb: Some(1412), ..libre() },
+            GateInputs { sys_avail_mb: Some(600), model_loaded: true, ..libre() },
+            GateInputs { cpu_pct: Some(85.0), proc_cpu_pct: Some(400.0), ..libre() },
+            GateInputs { cpu_pct: Some(79.0), ..libre() },
+            GateInputs { sys_avail_mb: None, cpu_pct: None, sample_age_s: None, ..libre() },
+            GateInputs { trigger_manual: true, since_start: MIN, pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+            GateInputs { since_start: 11 * MIN, pressure: n, sys_avail_mb: Some(2000), ..ocho_gb() },
+            GateInputs { tuning: modo(BatchMode::AwayOnly), trigger_manual: true, ..libre() },
+            GateInputs { person_mode: Some(BatchMode::Normal), tuning: modo(BatchMode::Off), ..libre() },
+            GateInputs { recording_active: true, recording_uses_stt: false, ..libre() },
+            GateInputs { sample_age_s: Some(300), ..libre() },
+        ];
+        assert!(tabla.len() >= 12);
+        let mut gos = 0;
+        for (k, base) in tabla.iter().enumerate() {
+            let normal = GateInputs { drain: false, user_away: false, ..*base };
+            let drain = GateInputs { drain: true, ..normal };
+            if gate(&normal) == GateDecision::Go {
+                gos += 1;
+                assert_eq!(gate(&drain), GateDecision::Go, "caso {}: el drenaje endureció", k);
+            }
+        }
+        assert!(gos >= 12, "la tabla debe ejercer el invariante (Go en Normal): {}", gos);
+
+        // Barrido exhaustivo sobre una rejilla de entradas.
+        let presiones = [PressureLevel::Normal, PressureLevel::Elevated, PressureLevel::Critical];
+        let avails = [None, Some(300), Some(600), Some(1000), Some(1412), Some(2000)];
+        let cpus = [None, Some(50.0), Some(85.0), Some(95.0)];
+        let procs = [None, Some(400.0)];
+        let modos = [None, Some(BatchMode::Normal), Some(BatchMode::AwayOnly), Some(BatchMode::Off)];
+        for p in presiones {
+            for a in avails {
+                for c in cpus {
+                    for pc in procs {
+                        for m in modos {
+                            for model in [false, true] {
+                                for mem in [8u8, 16] {
+                                    for start in [5 * MIN, 60 * MIN] {
+                                        for manual in [false, true] {
+                                            let normal = GateInputs {
+                                                pressure: p,
+                                                sys_avail_mb: a,
+                                                cpu_pct: c,
+                                                proc_cpu_pct: pc,
+                                                person_mode: m,
+                                                model_loaded: model,
+                                                memory_gb: mem,
+                                                since_start: start,
+                                                sample_age_s: a.map(|_| 10),
+                                                trigger_manual: manual,
+                                                ..libre()
+                                            };
+                                            if gate(&normal) == GateDecision::Go {
+                                                let drain = GateInputs { drain: true, ..normal };
+                                                assert_eq!(gate(&drain), GateDecision::Go, "{:?}", normal);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn headroom_por_estado_del_modelo() {
-        assert_eq!(required_headroom_mb(false), BATCH_HEADROOM_MB);
-        assert_eq!(required_headroom_mb(true), BATCH_HEADROOM_WARM_MB);
-        assert!(BATCH_HEADROOM_MB > BATCH_HEADROOM_WARM_MB);
+    fn defer_actions_tabla() {
+        let a = |clear_drain, unload_model| DeferActions { clear_drain, unload_model };
+        let casos: [(&str, bool, bool, DeferActions); 9] = [
+            ("pressure", true, true, a(true, true)),
+            ("pressure", false, false, a(false, false)),
+            ("startup_wait", true, false, a(true, false)),
+            ("startup_wait", false, true, a(false, true)),
+            ("floor", true, true, a(false, true)),
+            ("away_floor", false, true, a(false, true)),
+            ("cpu", true, false, a(false, false)),
+            ("no_sample", true, true, a(false, true)),
+            ("mode_off", false, false, a(false, false)),
+        ];
+        for (reason, drain, model, esperado) in casos {
+            assert_eq!(defer_actions(reason, drain, model), esperado, "{} drain={} model={}", reason, drain, model);
+        }
+    }
+
+    #[test]
+    fn gate_path_es_la_rama() {
+        assert_eq!(gate_path(&libre()), "normal");
+        assert_eq!(gate_path(&GateInputs { user_away: true, ..libre() }), "away");
+        assert_eq!(gate_path(&GateInputs { drain: true, ..libre() }), "drain");
+        assert_eq!(gate_path(&GateInputs { drain: true, user_away: true, ..ocho_gb() }), "away", "ausente gana a drain");
+        assert_eq!(
+            gate_path(&GateInputs { user_away: true, tuning: modo(BatchMode::Off), ..libre() }),
+            "normal",
+            "con modo Off no hay rama de ausencia"
+        );
+        assert_eq!(
+            gate_path(&GateInputs { user_away: true, drain: true, person_mode: Some(BatchMode::Off), ..libre() }),
+            "drain"
+        );
+        assert_eq!(branch(&GateInputs { user_away: true, ..libre() }), GateBranch::Away);
+    }
+
+    #[test]
+    fn piso_y_cpu_efectiva() {
+        assert_eq!(memory_floor(&libre(), GateBranch::Normal), (1412, "floor"));
+        assert_eq!(memory_floor(&libre(), GateBranch::Drain), (1412, "floor"));
+        assert_eq!(memory_floor(&GateInputs { model_loaded: true, ..libre() }, GateBranch::Normal), (512, "floor"));
+        assert_eq!(memory_floor(&libre(), GateBranch::Away), (900, "away_floor"));
+        assert_eq!(effective_cpu_pct(&GateInputs { cpu_pct: Some(85.0), proc_cpu_pct: Some(400.0), ..libre() }), Some(35.0));
+        assert_eq!(
+            effective_cpu_pct(&GateInputs { cpu_pct: Some(10.0), proc_cpu_pct: Some(800.0), ..libre() }),
+            Some(0.0),
+            "satura en 0"
+        );
+        assert_eq!(
+            effective_cpu_pct(&GateInputs { cpu_pct: Some(50.0), proc_cpu_pct: Some(100.0), cpu_cores: 0, ..libre() }),
+            Some(0.0),
+            "cpu_cores 0 se trata como 1"
+        );
+        assert_eq!(effective_cpu_pct(&GateInputs { cpu_pct: None, ..libre() }), None);
     }
 
     #[test]
