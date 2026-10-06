@@ -1,7 +1,7 @@
 ---
 slug: burbuja-reunion
 repo: maity_desktop
-status: approved
+status: executed
 base_commit: e02a5ac
 approved_at: 2026-10-06
 ---
