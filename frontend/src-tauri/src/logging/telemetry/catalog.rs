@@ -74,6 +74,10 @@ pub const JORNADA_IDLE_REASON_CHANGED: &str = "jornada.idle_reason_changed";
 //    logging/telemetry/window_shown.rs; #fixes-pre-0262, desde 0.2.62) ──
 pub const APP_WINDOW_SHOWN: &str = "app.window_shown";
 
+// ── Burbuja de reunión (emisor: Rust, meeting_bubble/) ──
+pub const MEETING_DETECTED: &str = "meeting.detected";
+pub const MEETING_BUBBLE_ACTION: &str = "meeting.bubble_action";
+
 // ── Guardado post-grabación (emisor: recordingLogService, outbox `recording_logs`) ──
 pub const MEETING_ID_GENERATED: &str = "meeting_id_generated"; // legacy
 pub const BUFFER_FLUSH_COMPLETED: &str = "buffer_flush_completed"; // legacy
