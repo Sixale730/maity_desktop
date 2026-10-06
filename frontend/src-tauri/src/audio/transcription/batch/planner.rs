@@ -31,7 +31,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::Notify;
 
 use crate::audio::recording_phase::{self, RecordingPhase};
-use crate::database::repositories::batch_queue::BatchQueueRepository;
+use crate::database::repositories::batch_queue::{BatchQueueRepository, QueueStats};
 use crate::logging::telemetry::status::TelemetryStatus;
 use crate::logging::mem_sampler::{self, PressureLevel};
 
@@ -65,6 +65,25 @@ static PLANNER_STARTED: OnceLock<Instant> = OnceLock::new();
 /// Latch del evento `stt.batch_deferred`: una fila por episodio de deferral
 /// (misma razón consecutiva no re-emite), no una por tick.
 static DEFER_LATCH: Mutex<Option<&'static str>> = Mutex::new(None);
+/// Último atraso de la cola (lo leen los latidos de salud sin consultar la DB).
+static QUEUE_STATS: Mutex<Option<QueueStats>> = Mutex::new(None);
+
+/// Snapshot del atraso de la cola, refrescado tras cada pasada y cada tick.
+/// `None` hasta la primera lectura.
+pub(crate) fn queue_stats_snapshot() -> Option<QueueStats> {
+    QUEUE_STATS.lock().ok().and_then(|g| *g)
+}
+
+async fn refresh_queue_stats(pool: &sqlx::SqlitePool) {
+    match BatchQueueRepository::queue_stats(pool).await {
+        Ok(stats) => {
+            if let Ok(mut g) = QUEUE_STATS.lock() {
+                *g = Some(stats);
+            }
+        }
+        Err(e) => warn!("[batch-planner] queue_stats falló: {}", e),
+    }
+}
 
 /// Señal "hay un job nuevo en pending" (la llaman los disparadores de F3).
 pub fn notify_enqueued() {
@@ -275,6 +294,44 @@ pub(crate) fn defer_actions(reason: &str, drain: bool, model_loaded: bool) -> De
     }
 }
 
+/// Pura. Etiqueta aditiva `deferred` del evento de estado de un job manual
+/// diferido (la UI muestra "se transcribirá cuando haya memoria").
+pub(crate) fn deferred_label(reason: &str) -> Option<&'static str> {
+    match reason {
+        "floor" | "away_floor" | "pressure" | "no_sample" | "stale_sample" => Some("memory"),
+        "cpu" => Some("cpu"),
+        "mode_off" | "mode_away_only" => Some("mode_off"),
+        _ => None,
+    }
+}
+
+/// Pura. Fuera del drenaje una pasada procesa a lo sumo `max` jobs.
+pub(crate) fn should_stop_pass(processed: usize, drain: bool, max: usize) -> bool {
+    !drain && processed >= max
+}
+
+/// Pura. Un segmento de jornada (`rotation`/`auto_close`) más corto que
+/// `min_secs` se descarta SIN cargar el modelo: jamás llegaría a
+/// `MIN_SEGMENT_WORDS`. `None` (duración desconocida) y `manual` ⇒ `false`.
+pub(crate) fn short_segment_discard(
+    trigger_kind: &str,
+    duration_secs: Option<f64>,
+    min_secs: f64,
+) -> bool {
+    matches!(trigger_kind, "rotation" | "auto_close") && duration_secs.is_some_and(|d| d < min_secs)
+}
+
+/// Duración del segmento desde `metadata.json.duration_seconds` (sin decodificar
+/// el audio). `None` si falta o es ilegible.
+pub(crate) fn read_segment_duration(folder_path: &str) -> Option<f64> {
+    let meta = Path::new(folder_path).join("metadata.json");
+    std::fs::read_to_string(&meta)
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|v| v.get("duration_seconds").and_then(|d| d.as_f64()))
+        .filter(|d| d.is_finite() && *d >= 0.0)
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Huérfanos — clasificación y orden de recuperación PUROS, tabulados en tests
 // ────────────────────────────────────────────────────────────────────────────
@@ -375,6 +432,7 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
         // que `process_queue`: el single-flight se conserva.
         if let Some(pool) = db_pool(&app) {
             recover_orphans(&pool).await;
+            refresh_queue_stats(&pool).await;
         }
         process_queue(&app).await;
     }
@@ -586,17 +644,31 @@ pub(crate) fn gate_path(i: &GateInputs) -> &'static str {
 /// Procesa jobs hasta vaciar la cola o hasta que el gate difiera.
 async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
     let Some(pool) = db_pool(app) else { return };
+    process_queue_inner(app, &pool).await;
+    refresh_queue_stats(&pool).await;
+}
+
+async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool) {
+    let pool = pool.clone();
     let Some(user) = current_user(app).await else {
         // Sin sesión el STT no calienta (fail-closed): los jobs esperan.
         return;
     };
 
     let mut processed_any = false;
+    // Jobs que ocuparon un turno de la pasada (tope `max_jobs_per_pass`).
+    let mut passed: usize = 0;
     // Jobs que fallaron en ESTA pasada: su reintento espera a la siguiente
     // (tick/arranque) en vez de re-tomarse en el acto y quemar los 5 intentos
     // en un segundo contra el mismo fallo.
     let mut failed_this_pass: Vec<i64> = Vec::new();
+    let mut capped = false;
     loop {
+        // Tope por pasada (fuera del drenaje): el resto espera al siguiente despertar.
+        if should_stop_pass(passed, DRAIN.load(Ordering::SeqCst), remote_config::current().max_jobs_per_pass) {
+            capped = true;
+            break;
+        }
         let job = match BatchQueueRepository::next_pending_excluding(&pool, &user, &failed_this_pass).await {
             Ok(Some(j)) => j,
             Ok(None) => break,
@@ -606,9 +678,56 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
             }
         };
 
+        // Segmento de jornada demasiado corto para llegar a MIN_SEGMENT_WORDS:
+        // se descarta ANTES del gate y sin cargar el modelo (ni lease).
+        let duration = read_segment_duration(&job.folder_path);
+        if short_segment_discard(&job.trigger_kind, duration, remote_config::current().short_segment_secs) {
+            if !BatchQueueRepository::claim(&pool, job.id).await.unwrap_or(false) {
+                continue;
+            }
+            let _ = BatchQueueRepository::complete(&pool, job.id, "discarded").await;
+            let folder = std::path::PathBuf::from(&job.folder_path);
+            match tokio::task::spawn_blocking(move || {
+                crate::audio::audio_retention::remove_audio_artifacts(&folder)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("[batch-planner] job {}: no se pudo borrar el audio corto: {}", job.id, e),
+                Err(e) => warn!("[batch-planner] job {}: borrado de audio corto abortó: {}", job.id, e),
+            }
+            emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind), None);
+            info!(
+                "[batch-planner] job {} ({}) descartado sin transcribir: segmento corto ({:?} s)",
+                job.id, job.trigger_kind, duration
+            );
+            emit_batch_job(
+                app,
+                &job.trigger_kind,
+                "none",
+                false,
+                TelemetryStatus::Ok,
+                job.attempts + 1,
+                None,
+                "discarded",
+                None,
+                &[
+                    ("discard_reason", serde_json::json!("short_segment")),
+                    ("audio_secs", serde_json::json!(duration)),
+                ],
+            )
+            .await;
+            continue;
+        }
+
         let inputs = collect_gate_inputs(job.trigger_kind == "manual").await;
         match gate(&inputs) {
             GateDecision::Defer(reason) => {
+                if job.trigger_kind == "manual" {
+                    if let Some(label) = deferred_label(reason) {
+                        emit_status(app, &job.folder_path, None, "pending", Some("manual"), Some(label));
+                    }
+                }
                 emit_deferred_latched(app, reason, inputs.pressure).await;
                 let actions = defer_actions(reason, inputs.drain, inputs.model_loaded);
                 if actions.clear_drain {
@@ -637,7 +756,7 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
         // Telemetría: la fila venía de una recuperación post-crash. Fiable en
         // el intento 1 (un fallo posterior pisa `last_error`).
         let recovered = job.last_error.as_deref() == Some("crash_recovery");
-        emit_status(app, &job.folder_path, None, "processing", Some(&job.trigger_kind));
+        emit_status(app, &job.folder_path, None, "processing", Some(&job.trigger_kind), None);
 
         info!(
             "[batch-planner] job {} ({}, intento {}): {}",
@@ -648,6 +767,7 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
         );
         let result = transcribe_folder(app, Path::new(&job.folder_path), "transcripts.json").await;
         processed_any = true;
+        passed += 1;
         match result {
             Ok(metrics) => {
                 // transcripts.json escrito: finalizar por el MISMO camino que el
@@ -657,20 +777,20 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
                 match finalize_job(app, &job).await {
                     SegmentOutcome::Saved(meeting_id) => {
                         let _ = BatchQueueRepository::complete(&pool, job.id, "done").await;
-                        emit_status(app, &job.folder_path, Some(&meeting_id), "ready", Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved", None).await;
+                        emit_status(app, &job.folder_path, Some(&meeting_id), "ready", Some(&job.trigger_kind), None);
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved", None, &[]).await;
                     }
                     SegmentOutcome::Discarded => {
                         let _ = BatchQueueRepository::complete(&pool, job.id, "discarded").await;
-                        emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded", None).await;
+                        emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind), None);
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded", None, &[]).await;
                     }
                     SegmentOutcome::Failed => {
                         let _ = BatchQueueRepository::fail(&pool, job.id, "finalize_failed", MAX_ATTEMPTS).await;
                         failed_this_pass.push(job.id);
                         let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
-                        emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind));
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed", None).await;
+                        emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind), None);
+                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed", None, &[]).await;
                     }
                 }
             }
@@ -679,10 +799,10 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
                 let _ = BatchQueueRepository::fail(&pool, job.id, &e, MAX_ATTEMPTS).await;
                 failed_this_pass.push(job.id);
                 let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
-                emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind));
+                emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind), None);
                 let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok();
                 let reason = scrub_batch_error(&e, &job.folder_path, home.as_deref());
-                emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "transcribe_failed", Some(&reason)).await;
+                emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "transcribe_failed", Some(&reason), &[]).await;
             }
         }
     }
@@ -692,6 +812,14 @@ async fn process_queue<R: Runtime>(app: &AppHandle<R>) {
     if processed_any {
         let outcome = crate::audio::transcription::engine::unload_stt(app, "batch_done").await;
         info!("[batch-planner] cola vacía, unload: {:?}", outcome);
+    }
+    if capped {
+        // Quedó trabajo: despertar de inmediato en vez de esperar el tick de 5 min.
+        if let Ok(Some(_)) =
+            BatchQueueRepository::next_pending_excluding(&pool, &user, &failed_this_pass).await
+        {
+            NOTIFY.notify_one();
+        }
     }
 }
 
@@ -758,6 +886,7 @@ fn emit_status<R: Runtime>(
     meeting_id: Option<&str>,
     status: &str,
     trigger: Option<&str>,
+    deferred: Option<&str>,
 ) {
     let _ = app.emit(
         crate::events::BATCH_TRANSCRIPTION_STATUS,
@@ -766,6 +895,8 @@ fn emit_status<R: Runtime>(
             "folderPath": folder_path,
             "status": status,
             "trigger": trigger,
+            // Aditivo (0.2.64): `memory|cpu|mode_off` en un manual diferido.
+            "deferred": deferred,
         }),
     );
 }
@@ -780,8 +911,9 @@ async fn emit_batch_job<R: Runtime>(
     metrics: Option<&super::transcriber::BatchMetrics>,
     outcome: &str,
     error: Option<&str>,
+    extra: &[(&str, serde_json::Value)],
 ) {
-    let payload = match metrics {
+    let mut payload = match metrics {
         Some(m) => serde_json::json!({
             "trigger": trigger,
             "gate": gate,
@@ -803,6 +935,11 @@ async fn emit_batch_job<R: Runtime>(
             "outcome": outcome,
         }),
     };
+    if let Some(obj) = payload.as_object_mut() {
+        for (k, v) in extra {
+            obj.insert((*k).to_string(), v.clone());
+        }
+    }
     crate::logging::telemetry::emit::emit_event(
         app,
         crate::logging::telemetry::context::process_session_id(),
@@ -1242,6 +1379,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn short_segment_discard_tabla() {
+        let casos: [(&str, &str, Option<f64>, bool); 8] = [
+            ("manual corto nunca", "manual", Some(5.0), false),
+            ("rotation 29.9", "rotation", Some(29.9), true),
+            ("rotation 30.0 no", "rotation", Some(30.0), false),
+            ("auto_close 7", "auto_close", Some(7.0), true),
+            ("sin duración no", "rotation", None, false),
+            ("manual sin duración", "manual", None, false),
+            ("rotation larga", "rotation", Some(3600.0), false),
+            ("trigger desconocido no", "otro", Some(1.0), false),
+        ];
+        for (nombre, trigger, dur, esperado) in casos {
+            assert_eq!(short_segment_discard(trigger, dur, 30.0), esperado, "{}", nombre);
+        }
+    }
+
+    #[test]
+    fn should_stop_pass_tabla() {
+        assert!(!should_stop_pass(0, false, 2));
+        assert!(!should_stop_pass(1, false, 2));
+        assert!(should_stop_pass(2, false, 2));
+        assert!(should_stop_pass(3, false, 2));
+        assert!(!should_stop_pass(50, true, 2), "en drenaje no hay tope");
+    }
+
+    #[test]
+    fn deferred_label_tabla() {
+        for r in ["floor", "away_floor", "pressure", "no_sample", "stale_sample"] {
+            assert_eq!(deferred_label(r), Some("memory"), "{}", r);
+        }
+        assert_eq!(deferred_label("cpu"), Some("cpu"));
+        assert_eq!(deferred_label("mode_off"), Some("mode_off"));
+        assert_eq!(deferred_label("mode_away_only"), Some("mode_off"));
+        assert_eq!(deferred_label("startup_wait"), None);
+        assert_eq!(deferred_label("streaming_active"), None);
+    }
+
+    #[test]
+    fn read_segment_duration_lee_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_string_lossy().to_string();
+        assert_eq!(read_segment_duration(&folder), None, "sin metadata.json");
+        std::fs::write(tmp.path().join("metadata.json"), r#"{"duration_seconds": 12.5}"#).unwrap();
+        assert_eq!(read_segment_duration(&folder), Some(12.5));
+        std::fs::write(tmp.path().join("metadata.json"), r#"{"duration_seconds": null}"#).unwrap();
+        assert_eq!(read_segment_duration(&folder), None);
+        std::fs::write(tmp.path().join("metadata.json"), "no es json").unwrap();
+        assert_eq!(read_segment_duration(&folder), None);
     }
 
     #[test]
