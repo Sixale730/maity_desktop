@@ -1,7 +1,8 @@
 // audio/transcription/batch/transcriber.rs
 //
 // Orquestador del lote: decodifica los dos canales del audio.mp4, filtra voz
-// con la compuerta de energía, trocea en chunks de 10-30 s y transcribe con
+// con el detector elegido (`VoiceGate`: Silero por defecto, compuerta de
+// energía como alternativa y respaldo), trocea en chunks de 10-30 s y transcribe con
 // Parakeet, reconstruyendo timestamps y escribiendo el mismo transcripts.json
 // del streaming (vía writer.rs).
 //
@@ -30,10 +31,11 @@ use tauri::{AppHandle, Runtime};
 
 use super::chunker::{chunk_region, AudioChunk};
 use super::decoder::{BatchChannel, ChannelDecoder, SAMPLE_RATE};
-use super::energy_gate::{EnergyGate, VoicedRegion};
+use super::energy_gate::{EnergyFallbackGate, EnergyGate, VoiceGate, VoicedRegion};
 use super::planner::GateBranch;
 use super::presence;
 use super::remote_config::{self, VadKind};
+use super::silero_gate::SileroGate;
 use super::writer::{build_segments, write_transcripts, BatchSegmentDraft};
 use crate::audio::transcription::engine::{self, WarmOutcome};
 use crate::audio::transcription::spanish_postprocess;
@@ -90,6 +92,34 @@ pub(crate) fn should_abort(branch: GateBranch, input_idle: Option<Duration>) -> 
     branch == GateBranch::Away && input_idle.is_some_and(|d| d < presence::AWAY_AFTER)
 }
 
+/// Construye el detector de voz de UN canal según `vad` (AC-17). Silero crea
+/// su propio procesador (no el del vivo); si su sesión ONNX no carga, el canal
+/// sigue con la compuerta de energía y se reporta `"energy_fallback"`. Devuelve
+/// el gate y su `kind()`.
+fn make_gate(vad: VadKind) -> (Box<dyn VoiceGate>, &'static str) {
+    let gate: Box<dyn VoiceGate> = match vad {
+        VadKind::Energy => Box::new(EnergyGate::new()),
+        VadKind::Silero => match SileroGate::new() {
+            Ok(g) => Box::new(g),
+            Err(e) => {
+                warn!("[batch] {}; se usa la compuerta de energía como respaldo", e);
+                Box::new(EnergyFallbackGate::new())
+            }
+        },
+    };
+    let kind = gate.kind();
+    (gate, kind)
+}
+
+/// Pura. Detector reportado por job a partir del de cada canal: si alguno cayó
+/// al respaldo, el job es `energy_fallback` (es lo que la telemetría debe ver).
+fn job_vad_kind(previous: Option<&'static str>, channel: &'static str) -> &'static str {
+    match previous {
+        Some("energy_fallback") => "energy_fallback",
+        _ => channel,
+    }
+}
+
 /// Métricas de un job de lote — el instrumento de la F1 para decidir el flip:
 /// WER se compara contra el transcripts.json del streaming; RTF y pico de RAM
 /// calibran el planner de la F2.
@@ -107,6 +137,8 @@ pub struct BatchMetrics {
     pub words: usize,
     pub discarded_hallucinations: usize,
     pub output_file: String,
+    /// Detector de voz con el que corrió el job: `silero|energy|energy_fallback`.
+    pub vad: &'static str,
 }
 
 /// Comando DEV (F1 del plan de lote, sin UI): corre el pipeline por lote sobre
@@ -180,10 +212,12 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
     let mut audio_secs = 0f64;
     let mut voiced_secs = 0f64;
     let mut discarded = 0usize;
+    let mut vad_used: Option<&'static str> = None;
 
     for channel in [BatchChannel::Left, BatchChannel::Right] {
         let mut decoder = ChannelDecoder::spawn(ffmpeg.clone(), &audio_path, channel).await?;
-        let mut gate = EnergyGate::new();
+        let (mut gate, gate_kind) = make_gate(opts.vad);
+        vad_used = Some(job_vad_kind(vad_used, gate_kind));
         let mut channel_samples = 0usize;
 
         // Un canal completo a la vez: ventana → gate → regiones cerradas →
@@ -253,10 +287,16 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
         words,
         discarded_hallucinations: discarded,
         output_file: folder.join(output_filename).to_string_lossy().to_string(),
+        vad: vad_used.unwrap_or("energy"),
     };
     info!(
-        "[batch] job listo: {:.1}s audio, {:.1}s con voz, {} segmentos, {} palabras, RTF {:.2}",
-        metrics.audio_secs, metrics.voiced_secs, metrics.segments, metrics.words, metrics.rtf
+        "[batch] job listo: {:.1}s audio, {:.1}s con voz ({}), {} segmentos, {} palabras, RTF {:.2}",
+        metrics.audio_secs,
+        metrics.voiced_secs,
+        metrics.vad,
+        metrics.segments,
+        metrics.words,
+        metrics.rtf
     );
     Ok(metrics)
 }
@@ -378,6 +418,26 @@ mod tests {
         assert_eq!(o.branch, GateBranch::Normal);
         assert_eq!(o.vad, remote_config::current().vad);
         assert!(!should_abort(o.branch, Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn job_vad_kind_tabla() {
+        assert_eq!(job_vad_kind(None, "silero"), "silero");
+        assert_eq!(job_vad_kind(Some("silero"), "silero"), "silero");
+        assert_eq!(job_vad_kind(Some("silero"), "energy_fallback"), "energy_fallback");
+        assert_eq!(job_vad_kind(Some("energy_fallback"), "silero"), "energy_fallback");
+        assert_eq!(job_vad_kind(None, "energy"), "energy");
+    }
+
+    #[test]
+    fn make_gate_respeta_el_vad_pedido() {
+        let (gate, kind) = make_gate(VadKind::Energy);
+        assert_eq!(kind, "energy");
+        assert_eq!(gate.kind(), "energy");
+        // Silero embebido carga en tests; si no, el respaldo debe reportarse.
+        let (gate, kind) = make_gate(VadKind::Silero);
+        assert_eq!(gate.kind(), kind);
+        assert!(kind == "silero" || kind == "energy_fallback", "kind {kind}");
     }
 
     #[test]
