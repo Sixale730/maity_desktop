@@ -174,6 +174,36 @@ describe('RecordingWidgetListener — gate de registro (issue #66)', () => {
     cleanup();
   });
 
+  it('payload con trigger y meetingName los pasa a handleRecordingStart (AC-9)', async () => {
+    registrationValue = true;
+    render(<RecordingWidgetListener />);
+    await fireWidgetStart({ trigger: 'meeting_bubble', meetingName: 'Reunión de Zoom' });
+    expect(handleRecordingStartMock).toHaveBeenCalledTimes(1);
+    expect(handleRecordingStartMock).toHaveBeenCalledWith({
+      trigger: 'meeting_bubble',
+      meetingName: 'Reunión de Zoom',
+    });
+    cleanup();
+  });
+
+  it('payload null llama a handleRecordingStart sin opciones (AC-9)', async () => {
+    registrationValue = true;
+    render(<RecordingWidgetListener />);
+    await fireWidgetStart(null);
+    expect(handleRecordingStartMock).toHaveBeenCalledTimes(1);
+    expect(handleRecordingStartMock.mock.calls[0][0]).toBeUndefined();
+    cleanup();
+  });
+
+  it('payload con devices y sin trigger llama sin opciones (AC-9)', async () => {
+    registrationValue = true;
+    render(<RecordingWidgetListener />);
+    await fireWidgetStart({ micDevice: 'Mic X', sysDevice: null });
+    expect(handleRecordingStartMock).toHaveBeenCalledTimes(1);
+    expect(handleRecordingStartMock.mock.calls[0][0]).toBeUndefined();
+    cleanup();
+  });
+
   it.each([false, null])(
     'con registro = %s NO arranca y avisa con toast (fail-closed)',
     async (value) => {
