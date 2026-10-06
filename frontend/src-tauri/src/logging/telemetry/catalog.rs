@@ -37,8 +37,9 @@ pub const AUDIO_CHECKPOINT_INTEGRITY: &str = "audio.checkpoint_integrity";
 pub const STT_ENGINE_LIFECYCLE: &str = "stt.engine_lifecycle";
 
 // ── Transcripción por lote (emisor: Rust, `audio/transcription/batch/planner.rs`;
-//    batch_job por job terminal, batch_deferred con latch por episodio) ──
+//    batch_job_started al reclamar, batch_job por job terminal, batch_deferred con latch) ──
 pub const STT_BATCH_JOB: &str = "stt.batch_job";
+pub const STT_BATCH_JOB_STARTED: &str = "stt.batch_job_started";
 pub const STT_BATCH_DEFERRED: &str = "stt.batch_deferred";
 
 // ── Auto-update silencioso del canal Store (emisor: Rust, `store_update.rs`) ──
