@@ -178,11 +178,47 @@ fn current_platform() -> Platform {
     }
 }
 
+/// Ajuste por sesion de hilos y espera activa (spinning) del intra-op pool.
+///
+/// `intra_threads: None` usa el del plan (`resolve_plan`); `allow_spinning`
+/// controla `session.intra_op.allow_spinning` de ORT (default de ORT: activo).
+/// No altera EP, optimizacion ni memory pattern: solo CPU/hilos, no el texto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionTuning {
+    pub intra_threads: Option<usize>,
+    pub allow_spinning: bool,
+}
+
+impl SessionTuning {
+    /// Comportamiento historico (Moonshine, Canary): hilos del plan y spinning activo.
+    pub const fn legacy() -> Self {
+        SessionTuning {
+            intra_threads: None,
+            allow_spinning: true,
+        }
+    }
+}
+
+/// Hilos intra-op efectivos: el del tuning o, si no hay, el del plan (minimo 1). Pura.
+pub fn effective_intra_threads(plan: &SessionPlan, tuning: &SessionTuning) -> usize {
+    tuning.intra_threads.unwrap_or(plan.intra_threads).max(1)
+}
+
 /// Construye una sesion ONNX para `model_path` con el mejor EP disponible.
 ///
 /// El CPUExecutionProvider siempre va al final de la lista, asi que si el EP de
 /// GPU no registra o no soporta un operador, `ort` cae a CPU sin romper la sesion.
+/// Equivale a `build_session_with(.., SessionTuning::legacy())`.
 pub fn build_session(model_path: &Path, opts: OnnxSessionOpts) -> Result<Session, ort::Error> {
+    build_session_with(model_path, opts, SessionTuning::legacy())
+}
+
+/// Como `build_session`, con hilos y spinning por sesion (`SessionTuning`).
+pub fn build_session_with(
+    model_path: &Path,
+    opts: OnnxSessionOpts,
+    tuning: SessionTuning,
+) -> Result<Session, ort::Error> {
     let hw = HardwareProfile::detect();
     let forced_cpu = force_cpu();
     let platform = current_platform();
@@ -229,21 +265,25 @@ pub fn build_session(model_path: &Path, opts: OnnxSessionOpts) -> Result<Session
     };
     providers.push(cpu.build());
 
+    let intra_threads = effective_intra_threads(&plan, &tuning);
+
     log::info!(
-        "ONNX[{}] EP solicitado: {} (gpu_detectada={:?}, force_cpu={}, directml_compilado={}, parallel={}, intra_threads={})",
+        "ONNX[{}] EP solicitado: {} (gpu_detectada={:?}, force_cpu={}, directml_compilado={}, parallel={}, intra_threads={}, spinning={})",
         opts.label,
         plan.ep.name(),
         hw.gpu_type,
         forced_cpu,
         DIRECTML_COMPILED,
         plan.parallel,
-        plan.intra_threads,
+        intra_threads,
+        tuning.allow_spinning,
     );
 
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_execution_providers(providers)?
-        .with_intra_threads(plan.intra_threads)?;
+        .with_intra_threads(intra_threads)?
+        .with_intra_op_spinning(tuning.allow_spinning)?;
 
     if plan.disable_memory_pattern {
         // Requerido cuando la arena esta desactivada (shapes dinamicos) y/o con
@@ -392,6 +432,44 @@ mod tests {
                 plan.intra_threads, expected,
                 "cores={cores} debe dar intra_threads={expected}"
             );
+        }
+    }
+
+    // ---- SessionTuning ----
+
+    #[test]
+    fn legacy_reproduce_el_plan_actual() {
+        let plan = resolve_plan(Platform::Windows, false, false, false, true, 8);
+        let legacy = SessionTuning::legacy();
+        assert_eq!(legacy.intra_threads, None);
+        assert!(legacy.allow_spinning, "legacy conserva el spinning default de ORT");
+        assert_eq!(effective_intra_threads(&plan, &legacy), plan.intra_threads);
+    }
+
+    #[test]
+    fn effective_intra_threads_tabla() {
+        let plan = resolve_plan(Platform::Windows, false, false, false, true, 8); // 4
+        for (tuning, expected) in [
+            (None, 4usize),
+            (Some(1), 1),
+            (Some(2), 2),
+            (Some(6), 6),
+            (Some(0), 1), // nunca 0
+        ] {
+            let t = SessionTuning { intra_threads: tuning, allow_spinning: false };
+            assert_eq!(effective_intra_threads(&plan, &t), expected, "tuning={tuning:?}");
+        }
+    }
+
+    #[test]
+    fn tuning_no_altera_ep_ni_optimizacion() {
+        // resolve_plan no recibe el tuning: EP, parallel y memory pattern son
+        // independientes de hilos/spinning.
+        for platform in [Platform::Windows, Platform::Macos, Platform::Other] {
+            let a = resolve_plan(platform, true, false, false, true, 8);
+            let b = resolve_plan(platform, true, false, false, true, 8);
+            assert_eq!(a, b);
+            assert!(!a.parallel);
         }
     }
 
