@@ -12,6 +12,15 @@
 use crate::database::models::BatchQueueJob;
 use sqlx::{Error as SqlxError, SqlitePool};
 
+/// Atraso de la cola (ver `BatchQueueRepository::queue_stats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct QueueStats {
+    pub pending: i64,
+    pub processing: i64,
+    pub failed: i64,
+    pub oldest_pending_age_s: Option<i64>,
+}
+
 pub struct BatchQueueRepository;
 
 impl BatchQueueRepository {
@@ -77,7 +86,8 @@ impl BatchQueueRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    /// El job `pending` más viejo del usuario (FIFO por id).
+    /// El job `pending` a atender primero del usuario: los `manual` antes que
+    /// el resto (FIFO por id dentro de cada clase).
     pub async fn next_pending(
         pool: &SqlitePool,
         user_id: &str,
@@ -89,6 +99,9 @@ impl BatchQueueRepository {
     /// la pasada actual del planner. Sin esto, `fail` los devolvía a `pending` y
     /// el siguiente `next_pending` los tomaba en el acto — los 5 intentos se
     /// quemaban en ~1 s. Así el reintento espera a la siguiente pasada (tick).
+    ///
+    /// Orden: los `manual` primero (hay alguien esperando; la jornada no), y
+    /// dentro de cada clase FIFO por `id`.
     pub async fn next_pending_excluding(
         pool: &SqlitePool,
         user_id: &str,
@@ -102,7 +115,7 @@ impl BatchQueueRepository {
         let sql = format!(
             "SELECT * FROM batch_transcription_queue
              WHERE status = 'pending' AND user_id = ?{}
-             ORDER BY id ASC LIMIT 1",
+             ORDER BY CASE WHEN trigger_kind = 'manual' THEN 0 ELSE 1 END, id ASC LIMIT 1",
             not_in
         );
         let mut q = sqlx::query_as::<_, BatchQueueJob>(&sql).bind(user_id);
@@ -191,6 +204,10 @@ impl BatchQueueRepository {
     /// Arranque: todo `processing` abandonado vuelve a `pending` (la app murió
     /// a mitad del job; el planner es single-flight, así que ninguna otra
     /// instancia puede tenerlo legítimamente).
+    ///
+    /// OBSOLETA para el planner (A2 pasa a `reset_processing_counting`): no
+    /// cuenta intento, así que un job que tumba la app se repite siempre.
+    /// Sigue aquí solo porque `planner.rs` aún la llama (fuera del alcance de A1).
     pub async fn reset_processing(pool: &SqlitePool) -> Result<u64, SqlxError> {
         let result = sqlx::query(
             "UPDATE batch_transcription_queue SET
@@ -200,6 +217,73 @@ impl BatchQueueRepository {
         .execute(pool)
         .await?;
         Ok(result.rows_affected())
+    }
+
+    /// Arranque: todo `processing` abandonado cuenta UN intento. Un job que
+    /// tumba la app (OOM, cuelgue) volvía a `pending` sin quemar nada y se
+    /// repetía en cada arranque: bloqueaba la cola FIFO y la actualización de
+    /// la Store (`store_update.rs::may_apply` rehúsa con `batch_processing`).
+    /// Ahora vuelve a `pending` con `attempts + 1` y `last_error =
+    /// 'interrupted'`, o a `failed` si agota `max_attempts` (el audio queda en
+    /// disco; "Reintentar" lo revive). Devuelve las filas tocadas.
+    pub async fn reset_processing_counting(
+        pool: &SqlitePool,
+        max_attempts: i64,
+    ) -> Result<u64, SqlxError> {
+        let result = sqlx::query(
+            "UPDATE batch_transcription_queue SET
+               attempts = attempts + 1,
+               last_error = 'interrupted',
+               status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
+               updated_at = datetime('now')
+             WHERE status = 'processing'",
+        )
+        .bind(max_attempts)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Devuelve un job `processing` a `pending` SIN gastar intento: el job no
+    /// falló, solo no corresponde seguir ahora. Usos: `user_returned` (aborto
+    /// de la rama de ausencia cuando la persona vuelve) y `owner_mismatch`
+    /// (el dueño del job no es el usuario actual). Solo desde `processing`;
+    /// `false` (0 filas) en cualquier otro estado.
+    pub async fn requeue(pool: &SqlitePool, id: i64, reason: &str) -> Result<bool, SqlxError> {
+        let result = sqlx::query(
+            "UPDATE batch_transcription_queue SET
+               status = 'pending', last_error = ?, updated_at = datetime('now')
+             WHERE id = ? AND status = 'processing'",
+        )
+        .bind(reason)
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Atraso de la cola de la MÁQUINA (todos los usuarios): conteos por
+    /// estado y edad del `pending` más viejo, en una sola consulta. La edad se
+    /// calcula contra el `now` de la misma consulta (ambos UTC).
+    pub async fn queue_stats(pool: &SqlitePool) -> Result<QueueStats, SqlxError> {
+        let (pending, processing, failed, oldest): (i64, i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT
+               COALESCE(SUM(status = 'pending'), 0),
+               COALESCE(SUM(status = 'processing'), 0),
+               COALESCE(SUM(status = 'failed'), 0),
+               CAST(strftime('%s', 'now') AS INTEGER)
+                 - MIN(CASE WHEN status = 'pending'
+                            THEN CAST(strftime('%s', created_at) AS INTEGER) END)
+             FROM batch_transcription_queue",
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok(QueueStats {
+            pending,
+            processing,
+            failed,
+            oldest_pending_age_s: oldest.map(|s| s.max(0)),
+        })
     }
 
     /// Filas `recording` (candidatas a recuperación post-crash). Sin filtro a
@@ -697,6 +781,95 @@ mod tests {
         assert_eq!(BatchQueueRepository::get_by_id(&pool, c).await.unwrap().unwrap().status, "failed");
         // Carpeta inexistente.
         assert!(!BatchQueueRepository::retry_failed(&pool, "C:/rec/nada", TEST_USER).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn next_pending_prioriza_manuales() {
+        let pool = setup_pool().await;
+        let rot = insert_recording(&pool, "C:/rec/rot").await; // rotation, id menor
+        let m1 = BatchQueueRepository::upsert_recording(&pool, "C:/rec/m1", None, None, "manual", TEST_USER, TEST_PID)
+            .await
+            .unwrap();
+        let m2 = BatchQueueRepository::upsert_recording(&pool, "C:/rec/m2", None, None, "manual", TEST_USER, TEST_PID)
+            .await
+            .unwrap();
+        for f in ["C:/rec/rot", "C:/rec/m1", "C:/rec/m2"] {
+            BatchQueueRepository::mark_pending(&pool, f).await.unwrap();
+        }
+        let n = BatchQueueRepository::next_pending(&pool, TEST_USER).await.unwrap().unwrap();
+        assert_eq!(n.id, m1, "manual con id mayor sale antes que la rotación más vieja");
+        let n = BatchQueueRepository::next_pending_excluding(&pool, TEST_USER, &[m1]).await.unwrap().unwrap();
+        assert_eq!(n.id, m2, "entre manuales, FIFO");
+        let n = BatchQueueRepository::next_pending_excluding(&pool, TEST_USER, &[m1, m2]).await.unwrap().unwrap();
+        assert_eq!(n.id, rot);
+    }
+
+    #[tokio::test]
+    async fn reset_processing_counting_quema_intento_y_agota_a_failed() {
+        let pool = setup_pool().await;
+        let id = insert_recording(&pool, "C:/rec/seg1").await;
+        BatchQueueRepository::mark_pending(&pool, "C:/rec/seg1").await.unwrap();
+        for i in 1..=5 {
+            BatchQueueRepository::claim(&pool, id).await.unwrap();
+            assert_eq!(BatchQueueRepository::reset_processing_counting(&pool, 5).await.unwrap(), 1);
+            let job = BatchQueueRepository::get_by_id(&pool, id).await.unwrap().unwrap();
+            assert_eq!(job.attempts, i);
+            assert_eq!(job.last_error.as_deref(), Some("interrupted"));
+            assert_eq!(job.status, if i < 5 { "pending" } else { "failed" });
+        }
+        // Sin filas processing no toca nada.
+        assert_eq!(BatchQueueRepository::reset_processing_counting(&pool, 5).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn requeue_conserva_attempts_y_solo_desde_processing() {
+        let pool = setup_pool().await;
+        let id = insert_recording(&pool, "C:/rec/seg1").await;
+        BatchQueueRepository::mark_pending(&pool, "C:/rec/seg1").await.unwrap();
+        // pending: no-op.
+        assert!(!BatchQueueRepository::requeue(&pool, id, "user_returned").await.unwrap());
+
+        BatchQueueRepository::claim(&pool, id).await.unwrap();
+        BatchQueueRepository::fail(&pool, id, "e1", 5).await.unwrap(); // attempts = 1
+        BatchQueueRepository::claim(&pool, id).await.unwrap();
+        assert!(BatchQueueRepository::requeue(&pool, id, "user_returned").await.unwrap());
+        let job = BatchQueueRepository::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.attempts, 1, "requeue no gasta intento");
+        assert_eq!(job.last_error.as_deref(), Some("user_returned"));
+        // Ya en pending otra vez: no-op.
+        assert!(!BatchQueueRepository::requeue(&pool, id, "x").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn queue_stats_cuenta_y_mide_la_antiguedad() {
+        let pool = setup_pool().await;
+        let empty = BatchQueueRepository::queue_stats(&pool).await.unwrap();
+        assert_eq!(
+            empty,
+            QueueStats { pending: 0, processing: 0, failed: 0, oldest_pending_age_s: None }
+        );
+
+        let a = insert_recording(&pool, "C:/rec/a").await;
+        let b = insert_recording(&pool, "C:/rec/b").await;
+        let c = insert_recording(&pool, "C:/rec/c").await;
+        insert_recording(&pool, "C:/rec/rec").await; // recording: no cuenta
+        for f in ["C:/rec/a", "C:/rec/b", "C:/rec/c"] {
+            BatchQueueRepository::mark_pending(&pool, f).await.unwrap();
+        }
+        // `a` es la más vieja: hace 2 h.
+        sqlx::query("UPDATE batch_transcription_queue SET created_at = datetime('now', '-2 hours') WHERE id = ?")
+            .bind(a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        BatchQueueRepository::claim(&pool, b).await.unwrap(); // processing
+        BatchQueueRepository::fail_permanent(&pool, c, "x").await.unwrap(); // failed
+
+        let s = BatchQueueRepository::queue_stats(&pool).await.unwrap();
+        assert_eq!((s.pending, s.processing, s.failed), (1, 1, 1));
+        let age = s.oldest_pending_age_s.expect("hay pending");
+        assert!((7199..=7210).contains(&age), "edad ~2 h, fue {}", age);
     }
 
     #[tokio::test]
