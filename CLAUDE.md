@@ -127,6 +127,7 @@ clean_start_backend.cmd               # Windows
 | `database/` | SQLite: `manager.rs`, `setup.rs` (migraciones), `maintenance.rs`, 7 repositorios en `repositories/` |
 | `api/` | Cliente HTTP + finalizacion cloud (`finalize.rs`, `retry_analysis.rs`) |
 | `meeting_detector/` | APAGADO por kill-switch; su `ProcessMonitor` lo reusa `scheduled_recording` |
+| `meeting_bubble/` | Burbuja de reunión: señal = app con el mic en uso (ConsentStore / CoreAudio), expande el `coach-float` y ofrece grabar; auto-stop solo de lo propio |
 | `notifications/` | Notificaciones con DND, consent y transporte nativo propio (`toast.rs`) |
 | `logging/` | Logger rotativo, `mem_sampler.rs`, telemetria (`telemetry/catalog.rs`), `incident.rs` |
 | `analytics/` | Event tracking (PostHog) |
@@ -391,6 +392,7 @@ Ojo: `tauri.<plataforma>.conf.json` **reemplaza** el array `externalBin`, no lo 
 - **Cliente Supabase**: ver § Cuentas, nube y análisis (arriba) y `docs/NUBE_CUENTAS_SYNC.md`.
 - **Deepgram** via Cloudflare Worker proxy — **la API key nunca llega al cliente**; token JWT de 5 min de Vercel `GET /api/conversations?action=deepgram-token` (#82; la ruta vieja `/api/deepgram-token` ya no existe); el Worker `maity-deepgram-proxy` es el único que conoce la key. Default: Nova-3, `es-419` (persiste en `transcript_settings` de SQLite). **No recrear `supabase/functions/`** (#67; ESLint bloquea `supabase.functions.invoke(`). Gotchas de JWT y tabla de archivos: `docs/NUBE_CUENTAS_SYNC.md`.
 - **Meeting Detector: APAGADO por `DETECTOR_KILL_SWITCH = true`** (`meeting_detector/mod.rs`; independiente de `settings.enabled`). **NO borrar el módulo** — `scheduled_recording` reusa su `ProcessMonitor`. Todo campo nuevo en `MeetingDetectorSettings` lleva `#[serde(default)]` o el parse resetea las preferencias en silencio. Criterios anti-falsos-positivos y cómo reactivar: `docs/REGLAS_AUDIO_GRABACION.md` § Meeting Detector.
+- **Burbuja de reunión (`meeting_bubble/`, oct-2026): la señal es "qué app usa el mic AHORA" (allow-list exacta), jamás procesos abiertos; NO reusar `ProcessMonitor`.** Auto-stop SOLO de la grabación que arrancó la burbuja (`owned` por trigger `meeting_bubble`); estados por `emit_to("coach-float")`, nunca broadcast; apagable con `MEETING_BUBBLE_KILL_SWITCH` o la preferencia `meeting_bubble_enabled`. Detalle: `docs/REGLAS_AUDIO_GRABACION.md` § Burbuja de reunión y `docs/UI_REGLAS.md` § Coach-float.
 
 ## Restricciones Importantes
 
