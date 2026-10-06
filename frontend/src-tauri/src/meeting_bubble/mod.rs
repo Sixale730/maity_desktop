@@ -8,6 +8,7 @@
 //! Este módulo es independiente de `meeting_detector/` (que sigue apagado).
 
 pub mod classify;
+pub mod signal;
 pub mod tracker;
 
 /// Kill-switch compilado de la burbuja de reunión.
