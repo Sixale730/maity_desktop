@@ -266,11 +266,74 @@ pub async fn open_system_settings(preference_pane: String) -> Result<(), String>
         .map_err(|e| format!("Failed to open system settings: {}", e))?;
 
     Ok(())
-} 
+}
+
+/// CPU acumulada por ESTE proceso (user + kernel) en milisegundos, vía
+/// `GetProcessTimes`. Sirve para medir cuánto costó de verdad un job del lote
+/// (delta entre dos lecturas), a diferencia de `mem_sampler::last_cpu_pct()`,
+/// que es la CPU del SISTEMA. `None` si la llamada falla o fuera de Windows.
+pub fn process_cpu_time_ms() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        let zero = FILETIME::default();
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: `GetCurrentProcess` devuelve un pseudo-handle que no se cierra
+        // y los cuatro FILETIME son locales vivos durante la llamada.
+        let ok = unsafe {
+            GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user)
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let ticks = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+        // FILETIME = ticks de 100 ns ⇒ 10_000 ticks por milisegundo.
+        Some((ticks(kernel).saturating_add(ticks(user))) / 10_000)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Pura. CPU media de la app durante un job, normalizada como `proc_cpu_pct` del
+/// mem_sampler (100 % = UN core): `proc_cpu_ms * 100 / wall_ms`. `None` si no hay
+/// lectura de CPU o `wall_ms == 0`.
+pub fn proc_cpu_pct_avg(proc_cpu_ms: Option<u64>, wall_ms: u64) -> Option<f64> {
+    if wall_ms == 0 {
+        return None;
+    }
+    proc_cpu_ms.map(|ms| ms as f64 * 100.0 / wall_ms as f64)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_cpu_pct_avg_tabla() {
+        assert_eq!(proc_cpu_pct_avg(Some(500), 0), None, "0 wall ⇒ None");
+        assert_eq!(proc_cpu_pct_avg(None, 1000), None, "sin lectura ⇒ None");
+        assert_eq!(proc_cpu_pct_avg(Some(1000), 1000), Some(100.0));
+        assert_eq!(proc_cpu_pct_avg(Some(3500), 1000), Some(350.0));
+        assert_eq!(proc_cpu_pct_avg(Some(0), 1000), Some(0.0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn process_cpu_time_ms_es_monotono() {
+        let a = process_cpu_time_ms().expect("GetProcessTimes responde en Windows");
+        // Quema un poco de CPU para que el segundo valor no sea menor.
+        let mut x = 0u64;
+        for i in 0..5_000_000u64 {
+            x = x.wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        let b = process_cpu_time_ms().unwrap();
+        assert!(b >= a);
+    }
 
     #[test]
     fn signature_kind_label_mapea_package_signature_kind() {

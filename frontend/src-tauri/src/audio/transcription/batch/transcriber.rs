@@ -140,6 +140,59 @@ pub struct BatchMetrics {
     pub output_file: String,
     /// Detector de voz con el que corrió el job: `silero|energy|energy_fallback`.
     pub vad: &'static str,
+    /// Milisegundos que tardó `ensure_stt_warm_parakeet` en ESTE job (0 si el
+    /// modelo ya estaba residente).
+    pub load_ms: u64,
+    /// Mínimo de `last_sys_avail_mb()` observado antes de cada chunk y al
+    /// terminar (RAM libre del sistema en su peor momento del job).
+    pub min_sys_avail_mb: Option<u64>,
+    /// CPU propia del proceso durante el job (user + kernel, `GetProcessTimes`);
+    /// `None` fuera de Windows o si la lectura falla.
+    pub proc_cpu_ms: Option<u64>,
+    /// `proc_cpu_ms * 100 / wall_ms` (100 % = un core), calculado por la pura
+    /// `utils::proc_cpu_pct_avg`.
+    pub proc_cpu_pct_avg: Option<f64>,
+    /// Hilos del encoder con los que se cargó la sesión (configuración efectiva).
+    pub encoder_threads: usize,
+    /// Hilos de las sesiones chicas (decoder_joint y preprocesador).
+    pub small_threads: usize,
+    /// Espera activa de ORT permitida en las sesiones de Parakeet.
+    pub spinning: bool,
+}
+
+/// Pura. Mínimo corrido de la RAM libre del sistema: ignora lecturas ausentes y
+/// conserva el menor valor visto.
+fn fold_min_avail(current: Option<u64>, sample: Option<u64>) -> Option<u64> {
+    match (current, sample) {
+        (Some(c), Some(s)) => Some(c.min(s)),
+        (None, s) => s,
+        (c, None) => c,
+    }
+}
+
+/// Configuración de hilos/spinning con la que cargan las sesiones de Parakeet
+/// ahora mismo: la misma función pura que usa `init_session`, con el perfil de
+/// hardware y el tuning vigente. Devuelve `(encoder_threads, small_threads, spinning)`.
+fn session_config_for_metrics() -> (usize, usize, bool) {
+    let hw = crate::audio::hardware_detector::HardwareProfile::detect();
+    let cfg = remote_config::current();
+    let enc = crate::parakeet_engine::model::parakeet_session_tuning(
+        "encoder-model",
+        hw.physical_cores,
+        hw.cpu_cores,
+        &cfg,
+    );
+    let small = crate::parakeet_engine::model::parakeet_session_tuning(
+        "decoder_joint-model",
+        hw.physical_cores,
+        hw.cpu_cores,
+        &cfg,
+    );
+    (
+        enc.intra_threads.unwrap_or(1),
+        small.intra_threads.unwrap_or(1),
+        cfg.allow_spinning,
+    )
 }
 
 /// Comando DEV (F1 del plan de lote, sin UI): corre el pipeline por lote sobre
@@ -187,7 +240,15 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
 
     // Evidencia del pico de carga en modo lote (calibra BATCH_HEADROOM_MB, F0c).
     crate::logging::mem_sampler::snapshot_now("batch-load");
-    match engine::ensure_stt_warm_parakeet(app, "batch").await? {
+    let load_started = Instant::now();
+    let warm = engine::ensure_stt_warm_parakeet(app, "batch").await?;
+    // 0 si el modelo ya estaba residente: la carga es parte del costo del job
+    // solo cuando este job la pagó.
+    let load_ms = match &warm {
+        WarmOutcome::Loaded { .. } => load_started.elapsed().as_millis() as u64,
+        _ => 0,
+    };
+    match warm {
         WarmOutcome::SkippedNoSession => {
             return Err(BatchError::Failed(
                 "Sin sesión: el lote no transcribe (mismo gate que la grabación)".into(),
@@ -208,6 +269,10 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
     );
 
     let start = Instant::now();
+    // CPU propia al inicio del trabajo de inferencia (el delta con la lectura
+    // final es el costo del job; la carga del modelo queda fuera a propósito).
+    let cpu_start_ms = crate::utils::process_cpu_time_ms();
+    let mut min_avail: Option<u64> = None;
     let lang_pref = crate::get_language_preference_internal();
     let mut drafts: Vec<BatchSegmentDraft> = Vec::new();
     let mut audio_secs = 0f64;
@@ -235,6 +300,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
                     &mut drafts,
                     &mut voiced_secs,
                     &mut discarded,
+                    &mut min_avail,
                     opts.branch,
                 )
                 .await?;
@@ -249,6 +315,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
                 &mut drafts,
                 &mut voiced_secs,
                 &mut discarded,
+                &mut min_avail,
                 opts.branch,
             )
             .await?;
@@ -278,6 +345,12 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
         0.0
     };
     crate::logging::mem_sampler::snapshot_now("batch-done");
+    min_avail = fold_min_avail(min_avail, crate::logging::mem_sampler::last_sys_avail_mb());
+    let proc_cpu_ms = match (cpu_start_ms, crate::utils::process_cpu_time_ms()) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+        _ => None,
+    };
+    let (encoder_threads, small_threads, spinning) = session_config_for_metrics();
 
     let metrics = BatchMetrics {
         audio_secs,
@@ -289,6 +362,13 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
         discarded_hallucinations: discarded,
         output_file: folder.join(output_filename).to_string_lossy().to_string(),
         vad: vad_used.unwrap_or("energy"),
+        load_ms,
+        min_sys_avail_mb: min_avail,
+        proc_cpu_ms,
+        proc_cpu_pct_avg: crate::utils::proc_cpu_pct_avg(proc_cpu_ms, wall_ms),
+        encoder_threads,
+        small_threads,
+        spinning,
     };
     info!(
         "[batch] job listo: {:.1}s audio, {:.1}s con voz ({}), {} segmentos, {} palabras, RTF {:.2}",
@@ -316,6 +396,7 @@ async fn process_region(
     drafts: &mut Vec<BatchSegmentDraft>,
     voiced_secs: &mut f64,
     discarded: &mut usize,
+    min_avail: &mut Option<u64>,
     branch: GateBranch,
 ) -> Result<(), BatchError> {
     *voiced_secs += region.duration_secs();
@@ -324,6 +405,7 @@ async fn process_region(
             info!("[batch] la persona volvió: se aborta el job de ausencia entre chunks");
             return Err(BatchError::Aborted("user_returned"));
         }
+        *min_avail = fold_min_avail(*min_avail, crate::logging::mem_sampler::last_sys_avail_mb());
         let start_secs = chunk.start_secs();
         let duration_secs = chunk.duration_secs();
         let raw = transcribe_chunk(engine, chunk).await?;
@@ -450,6 +532,15 @@ mod tests {
         let (gate, kind) = make_gate(VadKind::Silero);
         assert_eq!(gate.kind(), kind);
         assert!(kind == "silero" || kind == "energy_fallback", "kind {kind}");
+    }
+
+    #[test]
+    fn fold_min_avail_tabla() {
+        assert_eq!(fold_min_avail(None, None), None);
+        assert_eq!(fold_min_avail(None, Some(900)), Some(900));
+        assert_eq!(fold_min_avail(Some(900), None), Some(900));
+        assert_eq!(fold_min_avail(Some(900), Some(600)), Some(600));
+        assert_eq!(fold_min_avail(Some(600), Some(900)), Some(600));
     }
 
     #[test]
