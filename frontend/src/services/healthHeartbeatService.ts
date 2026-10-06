@@ -98,6 +98,16 @@ interface HealthSnapshot {
   /** Opcionales: tolera un Rust viejo en dev (sin estos campos aún). */
   idle_reason?: string | null
   jornada?: JornadaTelemetry | null
+  /** Atraso de la cola del lote (snapshot del planner). Opcional: tolera un Rust viejo. Desde 0.2.64. */
+  batch_queue?: BatchQueueStats | null
+}
+
+/** Espejo de `QueueStats` (Rust, database/repositories/batch_queue.rs). */
+export interface BatchQueueStats {
+  pending: number
+  processing: number
+  failed: number
+  oldest_pending_age_s: number | null
 }
 
 /**
@@ -178,6 +188,8 @@ interface DeviceProfile {
   /** Inicio rápido de Windows (`HiberbootEnabled`); null fuera de Windows o si no
    * se pudo leer el registro. Desde 0.2.62 (fixes-pre-0262, F3). */
   hiberboot_enabled: boolean | null
+  /** Núcleos físicos (`cpu_cores` son hilos lógicos); null si el SO no lo reporta. Desde 0.2.64. */
+  physical_cores: number | null
 }
 
 /** Tope de re-emisiones de `device.profile` por proceso mientras `jornada` sea `null`
@@ -299,6 +311,8 @@ class HealthHeartbeatService {
         peaks: snapshot.peaks,
         lag_seconds: snapshot.lag_seconds,
         queue,
+        // Atraso de la cola del lote (mismo snapshot que el latido nativo).
+        batch_queue: snapshot.batch_queue ?? null,
         // Excepción deliberada de cardinalidad: tier viaja en CADA beat porque
         // es el slice-by más frecuente ("¿la fuga es solo en tier Low?"). Las
         // demás dimensiones estáticas viven SOLO en device.profile — que esta

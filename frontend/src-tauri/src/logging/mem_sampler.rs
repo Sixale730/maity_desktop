@@ -404,9 +404,16 @@ async fn emit_native_heartbeat<R: Runtime>(
         // Sin `queue` (lo alimenta un listener del webview) y sin
         // `err_budget.webview` (limiter del JS): desde Rust no existen.
         "err_budget": { "rust": super::rust_error_bridge::budget_snapshot() },
-        // El tier lo resuelve `get_device_profile` en el frontend; el emisor
-        // nativo lo deja explícitamente nulo en vez de inventarlo.
-        "performance_tier": serde_json::Value::Null,
+        // Atraso de la cola del lote (snapshot del planner, sin consulta a
+        // DB); el heartbeat JS lo trae del mismo snapshot vía
+        // `get_health_snapshot`. Desde 0.2.64.
+        "batch_queue": crate::audio::transcription::batch::planner::queue_stats_snapshot(),
+        // Tier real (`HardwareProfile` cacheado en OnceLock: costo ~0). Antes
+        // iba `null` porque lo resolvía solo el frontend; desde 0.2.64 ambos
+        // emisores lo traen.
+        "performance_tier": crate::audio::hardware_detector::HardwareProfile::detect()
+            .performance_tier
+            .as_str(),
     });
 
     super::telemetry::emit::emit_event(
