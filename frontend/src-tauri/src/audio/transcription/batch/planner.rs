@@ -678,6 +678,22 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
             }
         };
 
+        // Pre-chequeo de dueño (E1): la cuenta pudo cambiar desde que arrancó la pasada.
+        // Un job ajeno NO carga el modelo ni se toca: vuelve a `pending` sin gastar intento
+        // y la pasada termina (todos los jobs que quedan son de la cuenta anterior).
+        let now_user = current_user(app).await;
+        if job.user_id.as_deref() != now_user.as_deref() {
+            if BatchQueueRepository::claim(&pool, job.id).await.unwrap_or(false) {
+                match BatchQueueRepository::requeue(&pool, job.id, "owner_mismatch").await {
+                    Ok(true) => {}
+                    Ok(false) => warn!("[batch-planner] job {}: requeue sin fila en processing", job.id),
+                    Err(e) => warn!("[batch-planner] job {}: requeue falló: {}", job.id, e),
+                }
+            }
+            info!("[batch-planner] job {}: la cuenta logueada no es la dueña; vuelve a pendiente", job.id);
+            break;
+        }
+
         // Segmento de jornada demasiado corto para llegar a MIN_SEGMENT_WORDS:
         // se descarta ANTES del gate y sin cargar el modelo (ni lease).
         let duration = read_segment_duration(&job.folder_path);
@@ -765,6 +781,21 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
             job.attempts + 1,
             job.folder_path
         );
+        // Reuso (E1, AC-22): el intento anterior YA escribió `transcripts.json` y falló en el
+        // finalize ⇒ no se vuelve a pagar la transcripción (ni se carga el modelo).
+        let transcripts_exists = Path::new(&job.folder_path).join("transcripts.json").is_file();
+        if can_reuse_transcript(job.last_error.as_deref(), transcripts_exists) {
+            info!("[batch-planner] job {}: reusa el transcripts.json del intento anterior", job.id);
+            processed_any = true;
+            passed += 1;
+            let outcome = finalize_job(app, &job).await;
+            let stop = apply_finalize_outcome(app, &pool, &job, path, recovered, None, true, outcome, &mut failed_this_pass).await;
+            if stop {
+                break;
+            }
+            continue;
+        }
+
         // La rama decide si el job puede abortar por regreso (solo `Away`).
         let opts = JobOptions { branch: branch(&inputs), vad: inputs.tuning.vad };
         let result =
@@ -776,25 +807,10 @@ async fn process_queue_inner<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::Sqlite
                 // transcripts.json escrito: finalizar por el MISMO camino que el
                 // streaming headless (SQLite + outbox cloud + descarte por umbral
                 // según origen — manual NUNCA descarta).
-                use crate::scheduled_recording::service::SegmentOutcome;
-                match finalize_job(app, &job).await {
-                    SegmentOutcome::Saved(meeting_id) => {
-                        let _ = BatchQueueRepository::complete(&pool, job.id, "done").await;
-                        emit_status(app, &job.folder_path, Some(&meeting_id), "ready", Some(&job.trigger_kind), None);
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "saved", None, &[]).await;
-                    }
-                    SegmentOutcome::Discarded => {
-                        let _ = BatchQueueRepository::complete(&pool, job.id, "discarded").await;
-                        emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind), None);
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, job.attempts + 1, Some(&metrics), "discarded", None, &[]).await;
-                    }
-                    SegmentOutcome::Failed => {
-                        let _ = BatchQueueRepository::fail(&pool, job.id, "finalize_failed", MAX_ATTEMPTS).await;
-                        failed_this_pass.push(job.id);
-                        let terminal = job.attempts + 1 >= MAX_ATTEMPTS;
-                        emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind), None);
-                        emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, job.attempts + 1, None, "finalize_failed", None, &[]).await;
-                    }
+                let outcome = finalize_job(app, &job).await;
+                let stop = apply_finalize_outcome(app, &pool, &job, path, recovered, Some(&metrics), false, outcome, &mut failed_this_pass).await;
+                if stop {
+                    break;
                 }
             }
             Err(BatchError::Aborted(reason)) => {
@@ -890,8 +906,139 @@ async fn finalize_job<R: Runtime>(
         enforce,
         // Lote: 0 segmentos = audio sin voz, no un fallo (lo escribió el transcriptor).
         true,
+        // Dueño del job: si la cuenta logueada es otra ⇒ `Failed(OwnerMismatch)` sin tocar
+        // SQLite (nunca se guarda en la cuenta nueva). Una fila sin `user_id` (legacy) no
+        // puede verificarse contra nadie: se trata como ajena.
+        Some(job.user_id.as_deref().unwrap_or("")),
     )
     .await
+}
+
+/// Aplica a la cola, la UI y la telemetría el desenlace del finalize de un job ya reclamado
+/// (`processing`). `metrics == None` cuando se reusó el `transcripts.json` (sin métricas de
+/// audio). Devuelve `true` si la pasada debe terminar (el job es de otra cuenta).
+#[allow(clippy::too_many_arguments)]
+async fn apply_finalize_outcome<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &sqlx::SqlitePool,
+    job: &crate::database::models::BatchQueueJob,
+    path: &str,
+    recovered: bool,
+    metrics: Option<&super::transcriber::BatchMetrics>,
+    reused: bool,
+    outcome: crate::scheduled_recording::service::SegmentOutcome,
+    failed_this_pass: &mut Vec<i64>,
+) -> bool {
+    use crate::scheduled_recording::service::SegmentOutcome;
+    let attempt = job.attempts + 1;
+    let reused_extra = ("reused_transcript", serde_json::json!(reused));
+    match outcome {
+        SegmentOutcome::Saved(meeting_id) => {
+            let _ = BatchQueueRepository::complete(pool, job.id, "done").await;
+            emit_status(app, &job.folder_path, Some(&meeting_id), "ready", Some(&job.trigger_kind), None);
+            emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, attempt, metrics, "saved", None, &[reused_extra]).await;
+            false
+        }
+        SegmentOutcome::Discarded => {
+            let _ = BatchQueueRepository::complete(pool, job.id, "discarded").await;
+            emit_status(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind), None);
+            emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Ok, attempt, metrics, "discarded", None, &[reused_extra]).await;
+            false
+        }
+        SegmentOutcome::Failed(reason) => {
+            let marker = format!("finalize_failed:{}", reason.as_str());
+            match finalize_disposition(reason, &job.trigger_kind) {
+                Disposition::Retry => {
+                    let _ = BatchQueueRepository::fail(pool, job.id, &marker, MAX_ATTEMPTS).await;
+                    failed_this_pass.push(job.id);
+                    let terminal = attempt >= MAX_ATTEMPTS;
+                    emit_status(app, &job.folder_path, None, if terminal { "failed" } else { "pending" }, Some(&job.trigger_kind), None);
+                    emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, attempt, None, "finalize_failed", Some(reason.as_str()), &[reused_extra]).await;
+                    false
+                }
+                Disposition::Permanent => {
+                    // Determinístico: repetir el finalize (o re-transcribir) da lo mismo.
+                    warn!("[batch-planner] job {}: finalize sin reintento ({})", job.id, reason.as_str());
+                    let _ = BatchQueueRepository::fail_permanent(pool, job.id, &marker).await;
+                    failed_this_pass.push(job.id);
+                    emit_status(app, &job.folder_path, None, "failed", Some(&job.trigger_kind), None);
+                    emit_batch_job(app, &job.trigger_kind, path, recovered, TelemetryStatus::Error, attempt, None, "finalize_failed", Some(reason.as_str()), &[reused_extra]).await;
+                    false
+                }
+                Disposition::DiscardNoSpeech => {
+                    // Manual sin voz: decisión, no fallo. El audio se CONSERVA (a diferencia
+                    // del descarte por umbral de jornada): la persona grabó a propósito.
+                    info!("[batch-planner] job {} ({}): sin voz detectada, descartado", job.id, job.trigger_kind);
+                    let _ = BatchQueueRepository::complete(pool, job.id, "discarded").await;
+                    emit_status_with_reason(app, &job.folder_path, None, "discarded", Some(&job.trigger_kind), None, Some("no_speech"));
+                    emit_batch_job(
+                        app,
+                        &job.trigger_kind,
+                        path,
+                        recovered,
+                        TelemetryStatus::Ok,
+                        attempt,
+                        metrics,
+                        "discarded",
+                        None,
+                        &[("discard_reason", serde_json::json!("no_speech")), reused_extra],
+                    )
+                    .await;
+                    false
+                }
+                Disposition::Requeue => {
+                    // Cambio de cuenta a mitad del job: nunca se guarda en la cuenta nueva.
+                    info!("[batch-planner] job {}: la cuenta cambió durante el job; vuelve a pendiente", job.id);
+                    match BatchQueueRepository::requeue(pool, job.id, "owner_mismatch").await {
+                        Ok(true) => {}
+                        Ok(false) => warn!("[batch-planner] job {}: requeue sin fila en processing", job.id),
+                        Err(e) => warn!("[batch-planner] job {}: requeue falló: {}", job.id, e),
+                    }
+                    emit_status(app, &job.folder_path, None, "pending", Some(&job.trigger_kind), None);
+                    true
+                }
+            }
+        }
+    }
+}
+
+/// Qué hace el planner con un `SegmentOutcome::Failed(reason)` (hotfix 0.2.64, E1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    /// Fallo transitorio: `fail(.., "finalize_failed:<reason>", MAX_ATTEMPTS)` como siempre.
+    Retry,
+    /// Fallo determinístico: repetir da lo mismo ⇒ `fail_permanent` sin quemar los 5 intentos.
+    Permanent,
+    /// Manual sin voz (0 segmentos): `discarded` con `reason: "no_speech"`, audio CONSERVADO.
+    DiscardNoSpeech,
+    /// El job es de otra cuenta: vuelve a `pending` sin gastar intento (`requeue`).
+    Requeue,
+}
+
+/// Pura. Disposición de un finalize fallido. `EmptyTranscript` ⇒ `DiscardNoSpeech` para
+/// cualquier origen: en jornada el finalize ya devuelve `Discarded` por `empty_is_discard`,
+/// así que en la práctica solo llega aquí una manual. `_trigger_kind` queda en la firma para
+/// que la tabla de tests fije la política por origen (manual/jornada) explícitamente.
+pub(crate) fn finalize_disposition(
+    reason: crate::scheduled_recording::service::FailReason,
+    _trigger_kind: &str,
+) -> Disposition {
+    use crate::scheduled_recording::service::FailReason;
+    match reason {
+        FailReason::OwnerMismatch => Disposition::Requeue,
+        FailReason::EmptyTranscript => Disposition::DiscardNoSpeech,
+        r if r.is_retryable() => Disposition::Retry,
+        _ => Disposition::Permanent,
+    }
+}
+
+/// Pura. ¿Se puede finalizar con el `transcripts.json` que ya está en disco, sin volver a
+/// transcribir? Solo si el intento anterior llegó a escribirlo y falló DESPUÉS, en el
+/// finalize (`last_error = "finalize_failed[:<reason>]"`), y el archivo sigue ahí. Cualquier
+/// otra marca (`interrupted`, `user_returned`, un error del transcriptor…) puede venir de un
+/// archivo a medio escribir o de otro intento: se re-transcribe.
+pub(crate) fn can_reuse_transcript(last_error: Option<&str>, transcripts_exists: bool) -> bool {
+    last_error.is_some_and(|e| e.starts_with("finalize_failed")) && transcripts_exists
 }
 
 /// Nombre de la reunión desde `metadata.json` (el saver lo escribe al arrancar);
@@ -923,6 +1070,20 @@ fn emit_status<R: Runtime>(
     trigger: Option<&str>,
     deferred: Option<&str>,
 ) {
+    emit_status_with_reason(app, folder_path, meeting_id, status, trigger, deferred, None);
+}
+
+/// `emit_status` con el campo aditivo `reason` (0.2.64, E1): hoy solo `"no_speech"` en el
+/// `discarded` de una manual sin voz (la UI muestra "Sin voz detectada").
+fn emit_status_with_reason<R: Runtime>(
+    app: &AppHandle<R>,
+    folder_path: &str,
+    meeting_id: Option<&str>,
+    status: &str,
+    trigger: Option<&str>,
+    deferred: Option<&str>,
+    reason: Option<&str>,
+) {
     let _ = app.emit(
         crate::events::BATCH_TRANSCRIPTION_STATUS,
         serde_json::json!({
@@ -932,6 +1093,8 @@ fn emit_status<R: Runtime>(
             "trigger": trigger,
             // Aditivo (0.2.64): `memory|cpu|mode_off` en un manual diferido.
             "deferred": deferred,
+            // Aditivo (0.2.64): motivo de un `discarded` (`no_speech`).
+            "reason": reason,
         }),
     );
 }
@@ -1414,6 +1577,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn finalize_disposition_tabla() {
+        use crate::scheduled_recording::service::FailReason;
+        // 9 razones × {manual, rotation}: la disposición no depende del origen.
+        let tabla: [(FailReason, Disposition); 9] = [
+            (FailReason::ReadError, Disposition::Retry),
+            (FailReason::InvalidJson, Disposition::Permanent),
+            (FailReason::NoSegmentsKey, Disposition::Permanent),
+            (FailReason::EmptyTranscript, Disposition::DiscardNoSpeech),
+            (FailReason::InvalidSegments, Disposition::Permanent),
+            (FailReason::NoAppState, Disposition::Retry),
+            (FailReason::NoUser, Disposition::Retry),
+            (FailReason::OwnerMismatch, Disposition::Requeue),
+            (FailReason::DbError, Disposition::Retry),
+        ];
+        assert_eq!(tabla.len(), FailReason::ALL.len(), "la tabla cubre todas las razones");
+        for (reason, esperado) in tabla {
+            for trigger in ["manual", "rotation"] {
+                assert_eq!(finalize_disposition(reason, trigger), esperado, "{:?} / {}", reason, trigger);
+            }
+        }
+    }
+
+    #[test]
+    fn can_reuse_transcript_tabla() {
+        let casos: [(&str, Option<&str>, bool, bool); 4] = [
+            ("finalize fallido + archivo ⇒ reusa", Some("finalize_failed:db_error"), true, true),
+            ("finalize fallido sin archivo ⇒ re-transcribe", Some("finalize_failed:read_error"), false, false),
+            ("otro motivo + archivo ⇒ re-transcribe", Some("interrupted"), true, false),
+            ("sin motivo + archivo ⇒ re-transcribe", None, true, false),
+        ];
+        for (nombre, last_error, exists, esperado) in casos {
+            assert_eq!(can_reuse_transcript(last_error, exists), esperado, "{}", nombre);
+        }
+        // Marca legacy sin motivo (filas de 0.2.63) también reusa.
+        assert!(can_reuse_transcript(Some("finalize_failed"), true));
     }
 
     #[test]
