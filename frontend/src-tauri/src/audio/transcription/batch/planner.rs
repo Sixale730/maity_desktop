@@ -408,8 +408,29 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
 const STARTUP_POOL_RETRIES: u32 = 10;
 const STARTUP_POOL_RETRY_DELAY: Duration = Duration::from_secs(3);
 
+/// Cada cuánto se relee `desktop_batch_tuning` + el modo por persona. El loop
+/// despierta al menos cada `RETRY_TICK`, así que la cadencia real es 60–65 min.
+const TUNING_REFRESH_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Pura: ¿toca releer la config remota?
+fn tuning_refresh_due(since_last_refresh: Duration) -> bool {
+    since_last_refresh >= TUNING_REFRESH_EVERY
+}
+
+/// Relee la config remota en una task APARTE: una red lenta (o un refresh de
+/// token) nunca bloquea una pasada; mientras tanto rige el valor cacheado.
+fn spawn_tuning_refresh<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        remote_config::refresh(&app).await;
+    });
+}
+
 async fn run<R: Runtime>(app: AppHandle<R>) {
     let _ = PLANNER_STARTED.set(Instant::now());
+    // Último tuning conocido (caché local) ANTES de cualquier decisión: sin red
+    // ni caché rige la garantía compilada (`EffectiveTuning::default()`).
+    remote_config::init_from_store(&app);
     // Recuperación ANTES de la pista libre (hotfix 0.2.64): un `processing`
     // abandonado debe dejar de bloquear la actualización de la Store
     // (`store_update.rs::may_apply` rehúsa con `batch_processing`) desde el
@@ -417,6 +438,9 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
     // la app termina en `failed` en vez de repetirse en cada arranque.
     startup_recovery(&app).await;
     tokio::time::sleep(STARTUP_DELAY).await;
+    // Config remota tras la pista libre (la sesión nativa ya se sembró).
+    spawn_tuning_refresh(&app);
+    let mut last_tuning_refresh = Instant::now();
     // El drenaje por backlog se pide igual que antes (tras la pista libre, con
     // la sesión ya restaurada), pero queda SUJETO al gate: en RAM < 12 GB la
     // espera `startup_wait` lo difiere y lo apaga (`defer_actions`).
@@ -425,6 +449,10 @@ async fn run<R: Runtime>(app: AppHandle<R>) {
         tokio::select! {
             _ = NOTIFY.notified() => {}
             _ = tokio::time::sleep(RETRY_TICK) => {}
+        }
+        if tuning_refresh_due(last_tuning_refresh.elapsed()) {
+            spawn_tuning_refresh(&app);
+            last_tuning_refresh = Instant::now();
         }
         // Huérfanos primero (barato: un SELECT casi siempre vacío): así una
         // pasada perdida al arranque (pool no listo, error de DB) se reintenta,
@@ -1685,6 +1713,14 @@ mod tests {
         for (reason, drain, model, esperado) in casos {
             assert_eq!(defer_actions(reason, drain, model), esperado, "{} drain={} model={}", reason, drain, model);
         }
+    }
+
+    #[test]
+    fn tuning_refresh_cada_hora() {
+        assert!(!tuning_refresh_due(Duration::from_secs(0)));
+        assert!(!tuning_refresh_due(Duration::from_secs(59 * 60)));
+        assert!(tuning_refresh_due(Duration::from_secs(60 * 60)));
+        assert!(tuning_refresh_due(Duration::from_secs(65 * 60)));
     }
 
     #[test]
