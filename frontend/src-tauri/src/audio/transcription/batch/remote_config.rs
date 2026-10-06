@@ -7,21 +7,37 @@
 // `warn!`), un JSON ilegible es `None`, y `current()` jamás falla: sin red ni
 // caché devuelve la garantía compilada.
 //
-// Este módulo es puro + estado + caché local (tauri store `batch_tuning.json`).
-// La lectura por red (`refresh`) y el modo por persona (RPC) llegan en B2.
+// Este módulo es puro + estado + caché local (tauri store `batch_tuning.json`)
+// + lectura por red (`refresh`, B2): la fila por PostgREST (`Accept-Profile:
+// maity`, la tabla vive en ese schema) y el modo por persona por el RPC
+// `public.get_desktop_batch_mode`. Regla de oro: un fallo de red NUNCA regresa
+// a defaults si hubo un valor conocido (`resolve_after_fetch`). El modo por
+// persona NO va en `system_config` (su RLS es `USING (TRUE)` para
+// `authenticated`: cualquiera lee todas las filas).
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
+use std::time::Duration;
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
+
+use crate::cloud_sync::session::get_valid_token;
+use crate::cloud_sync::CloudSyncState;
 
 const STORE_FILE: &str = "batch_tuning.json";
 const TUNING_KEY: &str = "tuning";
 const PERSON_MODE_KEY: &str = "person_mode";
 const FETCHED_AT_KEY: &str = "fetched_at";
+/// Clave de la fila en `maity.system_config`.
+const TUNING_ROW_KEY: &str = "desktop_batch_tuning";
+/// RPC (schema `public`) del modo por persona; puede no existir aún (404).
+const PERSON_MODE_RPC: &str = "get_desktop_batch_mode";
+/// Tope de cada lectura: el refresh corre fuera de la pasada, pero no debe
+/// quedarse colgado indefinidamente con la red mala.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,6 +255,18 @@ static CURRENT: RwLock<EffectiveTuning> = RwLock::new(EffectiveTuning {
     short_segment_secs: 30.0,
 });
 static PERSON_MODE: RwLock<Option<BatchMode>> = RwLock::new(None);
+/// Último documento conocido (caché o red): el `prev` de `resolve_after_fetch`.
+static LAST_KNOWN: RwLock<Option<BatchTuning>> = RwLock::new(None);
+
+fn last_known() -> Option<BatchTuning> {
+    LAST_KNOWN.read().ok().and_then(|g| g.clone())
+}
+
+fn set_last_known(tuning: Option<BatchTuning>) {
+    if let Ok(mut g) = LAST_KNOWN.write() {
+        *g = tuning;
+    }
+}
 
 /// Tuning vigente. Lock envenenado ⇒ la garantía compilada.
 pub fn current() -> EffectiveTuning {
@@ -285,6 +313,7 @@ pub fn init_from_store<R: Runtime>(app: &AppHandle<R>) {
         .get(PERSON_MODE_KEY)
         .and_then(|v| serde_json::from_value(v).ok());
     apply(tuning.as_ref(), current_tier());
+    set_last_known(tuning.clone());
     set_person_mode(person);
     info!(
         "[batch-tuning] caché local: tuning={} person_mode={:?}",
@@ -299,20 +328,240 @@ pub fn persist<R: Runtime>(
     tuning: &BatchTuning,
     person_mode: Option<BatchMode>,
 ) -> Result<(), String> {
+    write_store(app, Some(tuning), Some(person_mode))
+}
+
+/// Escribe SOLO las claves recibidas (`None` = no tocar): un refresh que trajo
+/// el modo por persona pero no la fila no debe pisar el tuning cacheado.
+/// `fetched_at` marca la última lectura exitosa de la fila.
+fn write_store<R: Runtime>(
+    app: &AppHandle<R>,
+    tuning: Option<&BatchTuning>,
+    person_mode: Option<Option<BatchMode>>,
+) -> Result<(), String> {
+    if tuning.is_none() && person_mode.is_none() {
+        return Ok(());
+    }
     let store = app
         .store(STORE_FILE)
         .map_err(|e| format!("Failed to access store: {}", e))?;
-    let t = serde_json::to_value(tuning).map_err(|e| format!("Failed to serialize: {}", e))?;
-    store.set(TUNING_KEY, t);
-    let pm = serde_json::to_value(person_mode).map_err(|e| format!("Failed to serialize: {}", e))?;
-    store.set(PERSON_MODE_KEY, pm);
-    store.set(
-        FETCHED_AT_KEY,
-        serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
-    );
+    if let Some(t) = tuning {
+        let v = serde_json::to_value(t).map_err(|e| format!("Failed to serialize: {}", e))?;
+        store.set(TUNING_KEY, v);
+        store.set(
+            FETCHED_AT_KEY,
+            serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+        );
+    }
+    if let Some(pm) = person_mode {
+        let v = serde_json::to_value(pm).map_err(|e| format!("Failed to serialize: {}", e))?;
+        store.set(PERSON_MODE_KEY, v);
+    }
     store
         .save()
         .map_err(|e| format!("Failed to persist store: {}", e))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Lectura remota (B2)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Resultado de leer la fila `desktop_batch_tuning`.
+#[derive(Debug, Clone)]
+pub enum FetchResult {
+    /// 200 con la fila y un JSON legible.
+    Found(BatchTuning),
+    /// 200 sin fila (`[]`): nadie la ha creado.
+    Missing,
+    /// Red, sin sesión, 401/403/5xx o JSON ilegible.
+    Failed(String),
+}
+
+/// Política pura del último valor conocido (AC-9): solo una fila legible
+/// reemplaza lo que había; sin fila o con fallo se conserva `prev`. Nunca
+/// regresa a defaults por un fallo si hubo un valor previo.
+pub fn resolve_after_fetch(prev: Option<BatchTuning>, fetched: FetchResult) -> Option<BatchTuning> {
+    match fetched {
+        FetchResult::Found(t) => Some(t),
+        FetchResult::Missing | FetchResult::Failed(_) => prev,
+    }
+}
+
+/// Interpreta la respuesta de `GET /rest/v1/system_config?select=value&key=eq…`.
+/// La columna `value` es TEXT (llega como string con el JSON adentro); si un
+/// día se migrara a JSONB llegaría como objeto: ambos se aceptan.
+pub fn parse_tuning_response(status: u16, body: &str) -> FetchResult {
+    if status != 200 {
+        return FetchResult::Failed(format!("http {}", status));
+    }
+    let rows: Vec<serde_json::Value> = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(_) => return FetchResult::Failed("json".to_string()),
+    };
+    let Some(row) = rows.into_iter().next() else {
+        return FetchResult::Missing;
+    };
+    let parsed = match row.get("value") {
+        Some(serde_json::Value::String(s)) => parse(s),
+        Some(v @ serde_json::Value::Object(_)) => serde_json::from_value(v.clone()).ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(t) => FetchResult::Found(t),
+        None => FetchResult::Failed("json".to_string()),
+    }
+}
+
+/// Interpreta la respuesta del RPC `get_desktop_batch_mode` (AC-10).
+/// - 200 con `"normal" | "away_only" | "off"` ⇒ `Ok(Some(modo))`.
+/// - 200 con `null` (sin modo asignado) ⇒ `Ok(None)`: manda el tier.
+/// - 404 (la función aún no existe: la migración vive en el repo web) ⇒
+///   `Ok(None)`.
+/// - 200 con otra cosa, o cualquier otro status ⇒ `Err`.
+pub fn parse_person_mode(status: u16, body: &str) -> Result<Option<BatchMode>, String> {
+    match status {
+        200 => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|_| "json".to_string())?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            serde_json::from_value::<BatchMode>(v)
+                .map(Some)
+                .map_err(|_| "modo desconocido".to_string())
+        }
+        404 => Ok(None),
+        s => Err(format!("http {}", s)),
+    }
+}
+
+/// Sesión + token vigentes. Sin `CloudSyncState` o sin sesión ⇒ `Err` con el
+/// prefijo `auth:no_session` (sin sesión no hay lectura; manda la caché).
+async fn session_and_token<R: Runtime>(app: &AppHandle<R>) -> Result<(String, String, String), String> {
+    let session = match app.try_state::<CloudSyncState>() {
+        Some(cloud) => cloud.snapshot().await,
+        None => None,
+    };
+    let Some(session) = session else {
+        return Err(crate::cloud_sync::session::ERR_NO_SESSION.to_string());
+    };
+    let token = get_valid_token(app).await?;
+    Ok((
+        session.supabase_url.trim_end_matches('/').to_string(),
+        session.anon_key,
+        token,
+    ))
+}
+
+/// Lee la fila `desktop_batch_tuning` de `maity.system_config` por PostgREST.
+pub async fn fetch_tuning<R: Runtime>(app: &AppHandle<R>) -> FetchResult {
+    let (base, anon_key, token) = match session_and_token(app).await {
+        Ok(t) => t,
+        Err(e) => return FetchResult::Failed(e),
+    };
+    let url = format!(
+        "{}/rest/v1/system_config?select=value&key=eq.{}",
+        base, TUNING_ROW_KEY
+    );
+    let response = match crate::api::HTTP
+        .get(&url)
+        .header("apikey", &anon_key)
+        .header("Authorization", format!("Bearer {}", token))
+        // Tabla del schema `maity`: al LEER por PostgREST el header es
+        // `Accept-Profile` (al escribir sería `Content-Profile`).
+        .header("Accept-Profile", "maity")
+        .header("Accept", "application/json")
+        .timeout(FETCH_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return FetchResult::Failed(format!("network: {}", e)),
+    };
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    parse_tuning_response(status, &body)
+}
+
+async fn fetch_person_mode_raw<R: Runtime>(app: &AppHandle<R>) -> Result<Option<BatchMode>, String> {
+    let (base, anon_key, token) = session_and_token(app).await?;
+    // El RPC vive en `public` (perímetro mediado): sin profile.
+    let url = format!("{}/rest/v1/rpc/{}", base, PERSON_MODE_RPC);
+    let response = crate::api::HTTP
+        .post(&url)
+        .header("apikey", &anon_key)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({}))
+        .timeout(FETCH_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("network: {}", e))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    parse_person_mode(status, &body)
+}
+
+/// Modo por persona. 404 (RPC inexistente) o cualquier error ⇒ `None`: manda
+/// el modo del tier.
+pub async fn fetch_person_mode<R: Runtime>(app: &AppHandle<R>) -> Option<BatchMode> {
+    fetch_person_mode_raw(app).await.ok().flatten()
+}
+
+/// Lee la fila y el modo por persona, aplica y cachea lo exitoso. Nunca
+/// falla ni regresa a defaults por un error: el último valor conocido manda.
+/// Lo llama el planner tras `STARTUP_DELAY` y cada 60 min, en una task aparte
+/// (una red lenta no bloquea ninguna pasada).
+pub async fn refresh<R: Runtime>(app: &AppHandle<R>) {
+    let fetched = fetch_tuning(app).await;
+    let fetched_label = match &fetched {
+        FetchResult::Found(_) => "found".to_string(),
+        FetchResult::Missing => "missing".to_string(),
+        FetchResult::Failed(e) => format!("failed({})", e),
+    };
+    let found = match &fetched {
+        FetchResult::Found(t) => Some(t.clone()),
+        _ => None,
+    };
+    if let FetchResult::Failed(e) = &fetched {
+        if e.starts_with(crate::cloud_sync::session::ERR_NO_SESSION) {
+            debug!("[batch-tuning] sin sesión: se conserva el último valor conocido");
+        } else {
+            warn!("[batch-tuning] lectura de {} falló: {}; se conserva el último valor conocido", TUNING_ROW_KEY, e);
+        }
+    }
+    let next = resolve_after_fetch(last_known(), fetched);
+    let tier = current_tier();
+    apply(next.as_ref(), tier);
+    set_last_known(next);
+
+    let person = fetch_person_mode_raw(app).await;
+    let person_cache = match &person {
+        Ok(m) => Some(*m),
+        Err(e) => {
+            debug!("[batch-tuning] modo por persona no disponible: {}", e);
+            None
+        }
+    };
+    // AC-10: 404 o cualquier error ⇒ `None` (manda el modo del tier).
+    let person_mode = person.ok().flatten();
+    set_person_mode(person_mode);
+
+    if let Err(e) = write_store(app, found.as_ref(), person_cache) {
+        warn!("[batch-tuning] no se pudo cachear: {}", e);
+    }
+
+    let eff = current();
+    info!(
+        "[batch-tuning] refresh: fila={} tier={} modo_efectivo={:?} (persona={:?}) floor={} away_floor={} vad={:?}",
+        fetched_label,
+        tier,
+        person_mode.unwrap_or(eff.mode),
+        person_mode,
+        eff.floor_mb,
+        eff.away_floor_mb,
+        eff.vad
+    );
 }
 
 #[cfg(test)]
@@ -398,6 +647,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve(Some(&t), "low").floor_mb, 600);
+    }
+
+    fn doc(floor: u64) -> BatchTuning {
+        parse(&format!(r#"{{"global":{{"floor_mb":{}}}}}"#, floor)).unwrap()
+    }
+
+    #[test]
+    fn resolve_after_fetch_tabla() {
+        // Found ⇒ el nuevo.
+        let r = resolve_after_fetch(Some(doc(600)), FetchResult::Found(doc(700)));
+        assert_eq!(r.unwrap().global.floor_mb, Some(700));
+        // Missing (sin fila) ⇒ prev.
+        let r = resolve_after_fetch(Some(doc(600)), FetchResult::Missing);
+        assert_eq!(r.unwrap().global.floor_mb, Some(600));
+        // Failed (red, 401/403, JSON malo) ⇒ prev: nunca defaults por fallo.
+        let r = resolve_after_fetch(Some(doc(600)), FetchResult::Failed("http 403".into()));
+        assert_eq!(r.unwrap().global.floor_mb, Some(600));
+        // Failed sin prev ⇒ None (rige la garantía compilada).
+        assert!(resolve_after_fetch(None, FetchResult::Failed("network".into())).is_none());
+        assert!(resolve_after_fetch(None, FetchResult::Missing).is_none());
+    }
+
+    #[test]
+    fn parse_tuning_response_tabla() {
+        let ok = r#"[{"value":"{\"global\":{\"floor_mb\":640}}"}]"#;
+        match parse_tuning_response(200, ok) {
+            FetchResult::Found(t) => assert_eq!(t.global.floor_mb, Some(640)),
+            other => panic!("esperaba Found, fue {:?}", other),
+        }
+        // value como objeto (JSONB) también vale.
+        match parse_tuning_response(200, r#"[{"value":{"global":{"vad":"energy"}}}]"#) {
+            FetchResult::Found(t) => assert_eq!(t.global.vad, Some(VadKind::Energy)),
+            other => panic!("esperaba Found, fue {:?}", other),
+        }
+        assert!(matches!(parse_tuning_response(200, "[]"), FetchResult::Missing));
+        assert!(matches!(
+            parse_tuning_response(200, r#"[{"value":"no es json"}]"#),
+            FetchResult::Failed(_)
+        ));
+        assert!(matches!(parse_tuning_response(200, r#"[{"value":null}]"#), FetchResult::Failed(_)));
+        assert!(matches!(parse_tuning_response(200, "<html>"), FetchResult::Failed(_)));
+        assert!(matches!(parse_tuning_response(401, "[]"), FetchResult::Failed(_)));
+        assert!(matches!(parse_tuning_response(403, "[]"), FetchResult::Failed(_)));
+        assert!(matches!(parse_tuning_response(500, ""), FetchResult::Failed(_)));
+    }
+
+    #[test]
+    fn parse_person_mode_tabla() {
+        assert_eq!(parse_person_mode(200, r#""off""#), Ok(Some(BatchMode::Off)));
+        assert_eq!(parse_person_mode(200, r#""away_only""#), Ok(Some(BatchMode::AwayOnly)));
+        assert_eq!(parse_person_mode(200, r#""normal""#), Ok(Some(BatchMode::Normal)));
+        assert_eq!(parse_person_mode(200, "null"), Ok(None), "sin modo asignado manda el tier");
+        assert!(parse_person_mode(200, r#""basura""#).is_err());
+        assert!(parse_person_mode(200, "basura").is_err());
+        assert_eq!(parse_person_mode(404, r#"{"code":"PGRST202"}"#), Ok(None), "RPC inexistente");
+        assert!(parse_person_mode(500, "").is_err());
+        assert!(parse_person_mode(401, "").is_err());
     }
 
     #[test]
