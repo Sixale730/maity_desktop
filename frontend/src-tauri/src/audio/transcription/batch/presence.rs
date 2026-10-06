@@ -56,10 +56,20 @@ pub(crate) fn observe_silence(prev: Option<SilenceRef>, snap: &VoiceActivitySnap
 
 /// Pura. ¿Ausente? `input_idle = None` (no se pudo leer / no Windows) nunca es
 /// ausencia: sin saber si alguien usa la máquina, no se le carga el pico.
-pub(crate) fn is_away(input_idle: Option<Duration>, voice_silence_ms: Option<u64>) -> bool {
+///
+/// `voice_silence_ms = None` significa "no hay dato de voz". Sin grabación
+/// activa eso es lo normal y basta la entrada; CON grabación activa (fase
+/// distinta de `Idle`) NO es ausencia: pasa durante el `take()` de una
+/// rotación, cuando `RECORDING_MANAGER` está vacío aunque se siga grabando
+/// (hotfix 0.2.64) — sin saber si hay voz, no se carga el modelo.
+pub(crate) fn is_away(
+    input_idle: Option<Duration>,
+    voice_silence_ms: Option<u64>,
+    recording_active: bool,
+) -> bool {
     let away_ms = AWAY_AFTER.as_millis() as u64;
     let input_away = input_idle.is_some_and(|d| d >= AWAY_AFTER);
-    let voice_away = voice_silence_ms.map_or(true, |ms| ms >= away_ms);
+    let voice_away = voice_silence_ms.map_or(!recording_active, |ms| ms >= away_ms);
     input_away && voice_away
 }
 
@@ -77,9 +87,11 @@ fn voice_silence_ms() -> Option<u64> {
     Some(silence)
 }
 
-/// Tiempo desde la última entrada de teclado/ratón de la sesión.
+/// Tiempo desde la última entrada de teclado/ratón de la sesión. `pub(crate)`:
+/// además del gate lo consulta el transcriptor entre chunks (aborto por
+/// regreso, hotfix 0.2.64).
 #[cfg(target_os = "windows")]
-fn input_idle() -> Option<Duration> {
+pub(crate) fn input_idle() -> Option<Duration> {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -93,13 +105,14 @@ fn input_idle() -> Option<Duration> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn input_idle() -> Option<Duration> {
+pub(crate) fn input_idle() -> Option<Duration> {
     None
 }
 
-/// Lectura real para el gate del planner.
-pub(crate) fn user_away() -> bool {
-    is_away(input_idle(), voice_silence_ms())
+/// Lectura real para el gate del planner. `recording_active` = fase de
+/// grabación distinta de `Idle` (la misma lectura que `GateInputs`).
+pub(crate) fn user_away(recording_active: bool) -> bool {
+    is_away(input_idle(), voice_silence_ms(), recording_active)
 }
 
 #[cfg(test)]
@@ -143,10 +156,25 @@ mod tests {
     fn ausente_exige_entrada_quieta_y_silencio() {
         let ten = AWAY_AFTER;
         let ten_ms = ten.as_millis() as u64;
-        assert!(is_away(Some(ten), Some(ten_ms)));
-        assert!(is_away(Some(ten), None), "sin grabación basta la entrada");
-        assert!(!is_away(Some(ten), Some(ten_ms - 1)), "llamada con la PC quieta");
-        assert!(!is_away(Some(ten - Duration::from_secs(1)), Some(ten_ms)));
-        assert!(!is_away(None, Some(ten_ms)), "sin poder leer la entrada nunca es ausencia");
+        assert!(is_away(Some(ten), Some(ten_ms), true));
+        assert!(is_away(Some(ten), None, false), "sin grabación basta la entrada");
+        assert!(!is_away(Some(ten), Some(ten_ms - 1), true), "llamada con la PC quieta");
+        assert!(!is_away(Some(ten - Duration::from_secs(1)), Some(ten_ms), true));
+        assert!(!is_away(None, Some(ten_ms), true), "sin poder leer la entrada nunca es ausencia");
+        assert!(!is_away(None, None, false), "sin entrada legible, tampoco sin grabación");
+    }
+
+    #[test]
+    fn grabacion_activa_sin_dato_de_voz_no_es_ausencia() {
+        // Durante el `take()` de una rotación `RECORDING_MANAGER` está vacío
+        // (voice_silence_ms = None) aunque la fase no sea Idle.
+        let ten = AWAY_AFTER;
+        assert!(!is_away(Some(ten), None, true), "grabando sin dato de voz: no es ausencia");
+        assert!(!is_away(Some(ten * 3), None, true), "ni con la entrada quieta horas");
+        assert!(is_away(Some(ten), None, false), "sin grabación sí basta la entrada");
+        assert!(
+            is_away(Some(ten), Some(ten.as_millis() as u64), true),
+            "grabando con silencio medido ≥ 10 min sí es ausencia"
+        );
     }
 }

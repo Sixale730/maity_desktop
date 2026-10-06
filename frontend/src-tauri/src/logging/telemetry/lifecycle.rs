@@ -36,7 +36,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime};
 
 use super::panics::{self, PanicTs};
@@ -560,6 +560,24 @@ pub(crate) fn resume_gap_ms(prev_tick_ms: u64, now_ms: u64) -> Option<u64> {
     (gap > RESUME_GAP_MS).then_some(gap)
 }
 
+/// Instante (monotónico) de la última reanudación detectada por el ticker.
+/// Lo consume el gate del lote (hotfix 0.2.64) para no cargar el modelo justo
+/// al reanudar, cuando el resto de las apps también se están rehidratando.
+static LAST_RESUME: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Registra "acabamos de reanudar" (lo llama el ticker al detectar el salto).
+fn mark_resumed(at: Instant) {
+    let mut slot = LAST_RESUME.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(at);
+}
+
+/// Tiempo desde la última reanudación de este proceso; `None` si no hubo
+/// ninguna (o el ticker aún no corre).
+pub(crate) fn since_last_resume() -> Option<Duration> {
+    let slot = LAST_RESUME.lock().unwrap_or_else(|e| e.into_inner());
+    slot.map(|t| t.elapsed())
+}
+
 /// Ticker propio (NO el `mem_sampler`, que arranca tarde): cada 60 s escribe
 /// `last_alive_ms` (no durable). `tokio::time::sleep` cuenta con `Instant`,
 /// que sigue corriendo durante la suspensión en Windows: el tick dispara justo
@@ -578,6 +596,11 @@ fn spawn_alive_ticker<R: Runtime>(app: AppHandle<R>) {
             });
 
             let durable = resume.is_some();
+            if durable {
+                // Antes de la escritura del marcador: el gate del lote debe
+                // verlo ya en su siguiente despertar.
+                mark_resumed(Instant::now());
+            }
             let resume_for_marker = resume.clone();
             let written = tokio::task::spawn_blocking(move || {
                 mutate_marker(durable, |m| {
@@ -1978,6 +2001,20 @@ mod tests {
         assert_eq!(resume_gap_ms(T0, T0 + RESUME_GAP_MS), None);
         assert_eq!(resume_gap_ms(T0, T0 + RESUME_GAP_MS + 1), Some(RESUME_GAP_MS + 1));
         assert_eq!(resume_gap_ms(T0, T0 - 5_000), None); // reloj hacia atrás
+    }
+
+    #[test]
+    fn since_last_resume_mide_desde_la_ultima_marca() {
+        // Único test que toca LAST_RESUME (el ticker no corre en tests).
+        let Some(hace_5_min) = Instant::now().checked_sub(Duration::from_secs(300)) else {
+            return; // reloj monotónico con < 5 min de vida: nada que medir
+        };
+        mark_resumed(hace_5_min);
+        let d = since_last_resume().expect("marcado");
+        assert!(d >= Duration::from_secs(299), "{:?}", d);
+        mark_resumed(Instant::now());
+        let d = since_last_resume().expect("re-marcado");
+        assert!(d < Duration::from_secs(60), "la marca nueva reemplaza a la vieja: {:?}", d);
     }
 
     // ── classify_exit (L2) ──
