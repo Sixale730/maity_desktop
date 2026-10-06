@@ -1,7 +1,7 @@
 ---
 slug: hotfix-0264-lote
 repo: maity_desktop
-status: approved
+status: executed
 base_commit: 32f4230a5852d10e32940751f277270c2cd73e3b
 approved_at: 2026-10-06T06:46:41Z
 ---
