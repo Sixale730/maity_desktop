@@ -23,6 +23,45 @@ Raíz de las rutas Rust: `frontend/src-tauri/src/`. El módulo nuevo se llama `m
   "phaseTag": "S4",
   "tasks": [
     {
+      "id": "T0a",
+      "title": "Deuda de tipos en tests (1/2): mocks tipados en RecordingControls.errorBreaker/listeners, retry y supabase sin debilitar aserciones",
+      "files": [
+        "frontend/src/components/recording/RecordingControls.errorBreaker.test.tsx",
+        "frontend/src/components/recording/RecordingControls.listeners.test.tsx",
+        "frontend/src/lib/retry.test.ts",
+        "frontend/src/lib/supabase.test.ts"
+      ],
+      "deps": [],
+      "risk": "medium",
+      "tdd": false,
+      "suites": [],
+      "verify": [
+        "cd /c/maity_burbuja/frontend && npm run test"
+      ],
+      "criteria": ["AC-15"],
+      "commit": "test: tipar mocks de RecordingControls, retry y supabase (deuda de tsc previa a la burbuja) (S4)"
+    },
+    {
+      "id": "T0b",
+      "title": "Deuda de tipos en tests (2/2): fixtures de minuta (MinutaHeroSummary, normalize-meeting-minutes), Update de updateService y layout.test de aux; tsc --noEmit queda en 0",
+      "files": [
+        "frontend/src/features/conversations/components/minuta/MinutaHeroSummary.test.tsx",
+        "frontend/src/features/conversations/utils/normalize-meeting-minutes.test.ts",
+        "frontend/src/services/updateService.test.ts",
+        "frontend/src/app/(aux)/layout.test.ts"
+      ],
+      "deps": ["T0a"],
+      "risk": "medium",
+      "tdd": false,
+      "suites": [],
+      "verify": [
+        "cd /c/maity_burbuja/frontend && npx tsc --noEmit",
+        "cd /c/maity_burbuja/frontend && npm run test"
+      ],
+      "criteria": ["AC-15"],
+      "commit": "test: fixtures de minuta, Update y layout aux tipados — npx tsc --noEmit en 0 errores (S4)"
+    },
+    {
       "id": "A1",
       "title": "meeting_bubble: modulo nuevo, kill-switch y clasificador puro de apps de reunion (exe, PFN, bundle id, titulos de navegador, autoexclusion)",
       "files": [
@@ -101,7 +140,7 @@ Raíz de las rutas Rust: `frontend/src-tauri/src/`. El módulo nuevo se llama `m
         "frontend/src/types/audio.ts",
         "frontend/src/components/recording/RecordingSettings.tsx"
       ],
-      "deps": [],
+      "deps": ["T0b"],
       "risk": "medium",
       "tdd": false,
       "suites": [],
@@ -218,7 +257,7 @@ Raíz de las rutas Rust: `frontend/src-tauri/src/`. El módulo nuevo se llama `m
         "frontend/src/components/RecordingWidgetListener.test.tsx",
         "frontend/src/hooks/useRecordingStart.ts"
       ],
-      "deps": [],
+      "deps": ["T0b"],
       "risk": "medium",
       "tdd": true,
       "suites": [],
@@ -272,6 +311,47 @@ Raíz de las rutas Rust: `frontend/src-tauri/src/`. El módulo nuevo se llama `m
   ]
 }
 ```
+
+## Parte 0 — Deuda de tipos en tests (agregada 2026-10-06 tras la corrida wf_d0b55566-ee9)
+
+La corrida `wf_d0b55566-ee9` se frenó en B1. La causa: `npx tsc --noEmit` NUNCA sale limpio en este repo. Hay 34 errores pre-existentes, todos en
+`*.test.ts(x)`, y son idénticos en main `e02a5ac`. Julio decidió arreglarlos antes de seguir. Lista exacta (2026-10-06):
+
+- `app/(aux)/layout.test.ts(107,71)`: TS2322, `string` no asignable a `"<entry>"`.
+- `RecordingControls.errorBreaker.test.tsx`:
+  - `(18,54)`: TS2554, el mock se declaró sin parámetros;
+  - `(83|105|127,54)` y `(152|177|181,43)`: TS2493, se indexa `mock.calls[0]` de una tupla `[]`.
+- `RecordingControls.listeners.test.tsx(159,5)`: TS2349, la expresión no es invocable.
+- `MinutaHeroSummary.test.tsx(15|22|28|34|44,…)`: TS2740, al fixture de meta le faltan propiedades del tipo; y `(44,69)`: TS2322, `{nombre,titulo,resumen}[]` no es `MinutaTema[]`.
+- `normalize-meeting-minutes.test.ts`:
+  - `(114|128|140|159|175|188,…)`: TS2353, `concretas` no existe;
+  - `(343|348|357|362,45)`: TS2345, objetos no asignables a `string | MinutaSeguimientoReunion`.
+- `retry.test.ts(292|322,30)`: TS2345, el argumento no es asignable a `never` (mock sin tipo de retorno).
+- `supabase.test.ts(122,21|48)`: TS2352 y TS2493 (conversión de `undefined` e índice 2 de una tupla `[]`).
+- `updateService.test.ts(79|103|142|408|418,33)`: TS2345, objeto literal no asignable a `Update`.
+
+### T0a / T0b. Reglas comunes
+1. **Solo tipos. No se debilita ninguna aserción** (`expect`), no se borra ningún test y no se cambia el comportamiento que se prueba. `npm run test` debe seguir con el
+   mismo número de tests verdes (606 al 2026-10-06).
+2. Mocks: tipar con la firma real, por ejemplo `vi.fn<(…) => …>()` o `vi.mocked(fn)`, o tomar los argumentos con `mock.calls[0]?.[0] as Tipo`. Evita `any`; si no
+   queda otra, usa `as unknown as Tipo` con un comentario de una línea que diga por qué.
+3. **Fixtures legacy a propósito** (p. ej. `concretas` en `normalize-meeting-minutes`, que prueba la normalización DESDE formatos viejos): no cambies los
+   datos. Castea la entrada (`as unknown as <tipo de parámetro real del normalizador>`) con el comentario "fixture legacy a propósito".
+   Si el fixture está incompleto respecto al tipo ACTUAL (p. ej. la meta de `MinutaHeroSummary`), completa los campos con valores neutros que no alteren lo
+   que asierta el test, o usa un helper `makeMeta(partial)` local al archivo.
+4. `updateService.test.ts`: `Update` es la clase de `@tauri-apps/plugin-updater`. Construye el doble con `as unknown as Update` en un helper `fakeUpdate({...})`
+   local al archivo.
+5. No toques código de producción. Si un error solo se resuelve cambiando un tipo de `src/` (no test), detente y anótalo en el reporte de la tarea.
+### T0a. Mocks tipados (RecordingControls.errorBreaker/listeners, retry, supabase)
+1. Aplica las reglas comunes a los 4 archivos de la tarea: errores TS2554/TS2493/TS2349 de mocks y TS2345/TS2352 de `retry` y `supabase`.
+2. Resultado: sus 4 archivos quedan sin errores de tsc. El resto conserva los suyos hasta T0b. Verifica con `npm run test`, y el refutador revisa con
+   `npx tsc --noEmit` que ningún error restante caiga en los archivos de T0a.
+
+### T0b. Fixtures de minuta, Update y layout aux
+1. Aplica las reglas comunes a `MinutaHeroSummary.test.tsx`, `normalize-meeting-minutes.test.ts` (los fixtures legacy van con cast y comentario),
+   `updateService.test.ts` (helper `fakeUpdate`) y `app/(aux)/layout.test.ts(107,71)`. En este último, tipa el literal como `as const` o ensancha el tipo
+   local; no cambies lo que el test compara.
+2. Resultado: `npx tsc --noEmit` exit 0 en todo el proyecto y `npm run test` con el mismo número de tests verdes.
 
 ## Parte A — Detección (Rust, puro + señal por SO)
 

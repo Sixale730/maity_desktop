@@ -24,7 +24,7 @@ foreground con timeout 600000. **El código macOS (A4 y las ramas `cfg(target_os
       { "cmd": "cd /c/maity_burbuja/frontend && npm run test", "expect": "vitest: 0 failed (línea base: la del árbol al arrancar la ejecución; 2026-10-05 eran 606 tests en 72 archivos)" }
     ],
     "tsc": [
-      { "cmd": "cd /c/maity_burbuja/frontend && npx tsc --noEmit", "expect": "sin salida, exit 0 (el repo no tiene script typecheck; npx tsc es la forma permitida)" }
+      { "cmd": "cd /c/maity_burbuja/frontend && npx tsc --noEmit", "expect": "sin salida, exit 0 (el repo no tiene script typecheck; npx tsc es la forma permitida). OJO: en la base e02a5ac había 34 errores pre-existentes en *.test.ts(x); T0a/T0b los eliminan y a partir de T0b esta suite es exigible" }
     ],
     "rust": [
       { "cmd": "cd /c/maity_burbuja/frontend/src-tauri && cargo test --lib", "expect": "test result: ok. 0 failed. FOREGROUND, timeout 600000" }
