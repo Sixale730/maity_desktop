@@ -8,9 +8,14 @@
 //!
 //! En uso <=> `LastUsedTimeStop == 0 && LastUsedTimeStart != 0`. Una app que
 //! murió con el mic abierto deja `Stop == 0` rancio, por eso cada candidato se
-//! confirma contra la tabla de procesos (liveness). Un navegador solo cuenta si
-//! alguna de sus ventanas top-level visibles tiene título de reunión, y las
-//! ventanas se enumeran SOLO si hay un navegador vivo usando el mic.
+//! confirma contra la tabla de procesos (liveness). Esa regla aplica SOLO a las
+//! apps de escritorio.
+//!
+//! Navegadores (enmienda 2026-10-06, como Wispr Flow): basta una ventana
+//! top-level visible de un proceso navegador con título de reunión, USE O NO el
+//! mic — así se detecta la sala de espera de Meet con el mic silenciado. Las
+//! ventanas se enumeran en cada lectura (EnumWindows, unos pocos ms); la tabla
+//! de procesos solo se lee si hay un candidato de mic o un título de reunión.
 //!
 //! La parte pura (todo menos `imp`) compila en cualquier plataforma bajo
 //! `test`; la lectura real es `#[cfg(windows)]`.
@@ -18,8 +23,8 @@
 use std::collections::HashMap;
 
 use crate::meeting_bubble::classify::{
-    classify_browser_title, classify_windows_nonpackaged, classify_windows_packaged, is_self,
-    Browser, MeetingApp, MicUser,
+    classify_browser_exe, classify_browser_title, classify_windows_nonpackaged,
+    classify_windows_packaged, is_self, Browser, MeetingApp, MicUser,
 };
 use crate::meeting_bubble::tracker::{Source, SourceKind};
 
@@ -106,14 +111,8 @@ pub fn nonpackaged_key_to_path(key: &str) -> String {
 fn packaged_process_names(user: MicUser) -> &'static [&'static str] {
     match user {
         MicUser::App(MeetingApp::Teams) => &["ms-teams.exe"],
+        MicUser::Browser(Browser::Arc) => &["arc.exe"],
         _ => &[],
-    }
-}
-
-fn browser_exe_name(b: Browser) -> &'static str {
-    match b {
-        Browser::Chrome => "chrome.exe",
-        Browser::Edge => "msedge.exe",
     }
 }
 
@@ -146,8 +145,13 @@ fn push_unique(out: &mut Vec<Source>, app: MeetingApp, kind: SourceKind) {
     }
 }
 
-/// Fuentes finales: apps de escritorio vivas tal cual; un navegador vivo solo
-/// si una ventana visible DE ESE navegador tiene título de reunión.
+/// Fuentes finales:
+/// - escritorio: las apps vivas con el mic (`live`), tal cual;
+/// - navegadores: una ventana visible cuyo proceso es un navegador de la
+///   allow-list (`classify_browser_exe`) y cuyo título es de reunión. NO mira
+///   `live`: un navegador cuenta aunque no use el mic (enmienda 2026-10-06).
+///   El dueño se exige para que un Notepad titulado "Meet: abc-defg-hij" no
+///   cuente.
 pub fn resolve_sources(live: &[MicUser], procs: &[LiveProc], windows: &[WindowInfo]) -> Vec<Source> {
     let mut out = Vec::new();
     for u in live {
@@ -155,50 +159,37 @@ pub fn resolve_sources(live: &[MicUser], procs: &[LiveProc], windows: &[WindowIn
             push_unique(&mut out, *app, SourceKind::Desktop);
         }
     }
-    let browser_names: Vec<&str> = live
-        .iter()
-        .filter_map(|u| match u {
-            MicUser::Browser(b) => Some(browser_exe_name(*b)),
-            MicUser::App(_) => None,
-        })
-        .collect();
-    if browser_names.is_empty() {
-        return out;
-    }
     let by_pid: HashMap<u32, &LiveProc> = procs.iter().map(|p| (p.pid, p)).collect();
     for w in windows {
+        let Some(app) = classify_browser_title(&w.title) else { continue };
         let Some(p) = by_pid.get(&w.pid) else { continue };
-        if !browser_names.contains(&p.name.as_str()) {
-            continue;
-        }
-        if let Some(app) = classify_browser_title(&w.title) {
+        if classify_browser_exe(&p.name).is_some() {
             push_unique(&mut out, app, SourceKind::Browser);
         }
     }
     out
 }
 
-/// Composición pura con lecturas perezosas: la tabla de procesos solo si hay
-/// candidatos y las ventanas solo si hay un navegador vivo con el mic.
+/// Composición pura. Las ventanas se leen siempre (son la señal de los
+/// navegadores); la tabla de procesos solo si hay un candidato de escritorio
+/// con el mic o una ventana con título de reunión. Las entradas de NAVEGADOR
+/// del ConsentStore se ignoran: ya no deciden nada.
 pub fn sources_from<P, W>(entries: &[ConsentEntry], read_procs: P, read_windows: W) -> Vec<Source>
 where
     P: FnOnce() -> Vec<LiveProc>,
     W: FnOnce() -> Vec<WindowInfo>,
 {
-    let cands = candidates(entries);
-    if cands.is_empty() {
+    let windows = read_windows();
+    let has_meeting_title = windows.iter().any(|w| classify_browser_title(&w.title).is_some());
+    let cands: Vec<Candidate> = candidates(entries)
+        .into_iter()
+        .filter(|c| matches!(c.user, MicUser::App(_)))
+        .collect();
+    if cands.is_empty() && !has_meeting_title {
         return Vec::new();
     }
     let procs = read_procs();
     let live = live_users(&cands, &procs);
-    if live.is_empty() {
-        return Vec::new();
-    }
-    let windows = if live.iter().any(|u| matches!(u, MicUser::Browser(_))) {
-        read_windows()
-    } else {
-        Vec::new()
-    };
     resolve_sources(&live, &procs, &windows)
 }
 
@@ -503,43 +494,90 @@ mod tests {
 
     // ── navegadores y títulos ────────────────────────────────────────────
 
+    const OPERA_GX_EXE: &str = r"C:\Users\jagv1\AppData\Local\Programs\Opera GX\opera.exe";
+    const BRAVE_EXE: &str = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+
     #[test]
     fn browser_counts_only_with_meeting_title() {
-        let live = [MicUser::Browser(Browser::Chrome)];
         let procs = [proc_(20, CHROME_EXE)];
-        let src = resolve_sources(&live, &procs, &[win(20, "Gmail - Google Chrome"), win(20, "Meet - abc-defg-hij - Google Chrome")]);
+        let src = resolve_sources(&[], &procs, &[win(20, "Gmail - Google Chrome"), win(20, "Meet - abc-defg-hij - Google Chrome")]);
         assert_eq!(src, vec![Source { app: MeetingApp::GoogleMeet, kind: SourceKind::Browser }]);
-        assert!(resolve_sources(&live, &procs, &[win(20, "Gmail - Google Chrome")]).is_empty());
-        assert!(resolve_sources(&live, &procs, &[]).is_empty());
+        assert!(resolve_sources(&[], &procs, &[win(20, "Gmail - Google Chrome")]).is_empty());
+        assert!(resolve_sources(&[], &procs, &[]).is_empty());
     }
 
     #[test]
-    fn meeting_title_in_other_process_does_not_count() {
-        let live = [MicUser::Browser(Browser::Chrome)];
-        let procs = [proc_(20, CHROME_EXE), proc_(30, r"C:\Windows\notepad.exe"), proc_(40, EDGE_EXE)];
-        // Título de reunión en el bloc de notas o en Edge (que no tiene el mic).
-        let windows = [win(30, "Meet - notas.txt - Notepad"), win(40, "Zoom Meeting - Microsoft Edge")];
-        assert!(resolve_sources(&live, &procs, &windows).is_empty());
+    fn meet_lobby_in_opera_without_mic_counts() {
+        // Caso real 2026-10-06: sala de espera de Meet en Opera GX, mic
+        // silenciado, NINGUNA entrada del ConsentStore en uso.
+        let src = sources_from(
+            &[np("C:#Users#jagv1#AppData#Local#Programs#Opera GX#opera.exe", T, T + 5)],
+            || vec![proc_(15988, OPERA_GX_EXE)],
+            || vec![win(15988, "Meet: fre-nnqe-mkr - Opera")],
+        );
+        assert_eq!(src, vec![Source { app: MeetingApp::GoogleMeet, kind: SourceKind::Browser }]);
+    }
+
+    #[test]
+    fn meet_home_page_does_not_count() {
+        let src = sources_from(&[], || vec![proc_(1, OPERA_GX_EXE)], || vec![win(1, "Google Meet - Opera")]);
+        assert!(src.is_empty());
+    }
+
+    #[test]
+    fn meeting_title_in_non_browser_process_does_not_count() {
+        let procs = [proc_(30, r"C:\Windows\notepad.exe"), proc_(31, r"C:\Program Files\Zoom\bin\Zoom.exe")];
+        let windows = [
+            win(30, "Meet: abc-defg-hij - Notepad"),
+            win(31, "Zoom Meeting"),
+        ];
+        assert!(resolve_sources(&[], &procs, &windows).is_empty());
         // Ventana de un PID desconocido.
-        assert!(resolve_sources(&live, &procs, &[win(99, "Meet - x")]).is_empty());
+        assert!(resolve_sources(&[], &procs, &[win(99, "Meet: abc-defg-hij")]).is_empty());
     }
 
     #[test]
-    fn edge_teams_web_counts() {
-        let c = candidates(&[np(EDGE_KEY, T, 0)]);
-        assert_eq!(users(&c), vec![MicUser::Browser(Browser::Edge)]);
-        assert!(is_alive(&c[0], &[proc_(40, EDGE_EXE)]));
-        let live = [MicUser::Browser(Browser::Edge)];
-        let procs = [proc_(40, EDGE_EXE)];
-        let src = resolve_sources(&live, &procs, &[win(40, "Standup | Microsoft Teams - Microsoft Edge")]);
-        assert_eq!(src, vec![Source { app: MeetingApp::TeamsWeb, kind: SourceKind::Browser }]);
+    fn web_meetings_count_in_any_allowed_browser() {
+        let procs = [proc_(40, EDGE_EXE), proc_(41, BRAVE_EXE)];
+        let src = resolve_sources(
+            &[],
+            &procs,
+            &[
+                win(40, "Zoom Meeting - Microsoft Edge"),
+                win(41, "Standup | Microsoft Teams - Brave"),
+            ],
+        );
+        assert_eq!(
+            src,
+            vec![
+                Source { app: MeetingApp::ZoomWeb, kind: SourceKind::Browser },
+                Source { app: MeetingApp::TeamsWeb, kind: SourceKind::Browser },
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_mic_entry_alone_does_not_count() {
+        // Chrome con el mic abierto pero sin título de reunión (p. ej. un
+        // dictado web): ya no es fuente, y ni siquiera se lee la tabla.
+        let procs_called = Cell::new(false);
+        let src = sources_from(
+            &[np(CHROME_KEY, T, 0), np(EDGE_KEY, T, 0)],
+            || {
+                procs_called.set(true);
+                vec![proc_(20, CHROME_EXE)]
+            },
+            || vec![win(20, "Gmail - Google Chrome")],
+        );
+        assert!(src.is_empty());
+        assert!(!procs_called.get());
     }
 
     #[test]
     fn desktop_first_and_dedup_by_app() {
-        let live = [MicUser::Browser(Browser::Chrome), MicUser::App(MeetingApp::Zoom)];
+        let live = [MicUser::App(MeetingApp::Zoom)];
         let procs = [proc_(20, CHROME_EXE)];
-        let windows = [win(20, "Meet - a - Google Chrome"), win(20, "Meet - b - Google Chrome")];
+        let windows = [win(20, "Meet: abc-defg-hij - Google Chrome"), win(20, "Meet: xyz-wxyz-xyz - Google Chrome")];
         assert_eq!(
             resolve_sources(&live, &procs, &windows),
             vec![
@@ -552,7 +590,7 @@ mod tests {
     // ── composición perezosa ─────────────────────────────────────────────
 
     #[test]
-    fn no_candidates_reads_neither_procs_nor_windows() {
+    fn nothing_relevant_skips_process_table() {
         let procs_called = Cell::new(false);
         let wins_called = Cell::new(false);
         let entries = [np(CHROME_KEY, T, T + 1), pk(WHATSAPP_PFN, T, 0), np(MAITY_DEV_KEY, T, 0)];
@@ -564,56 +602,34 @@ mod tests {
             },
             || {
                 wins_called.set(true);
-                Vec::new()
+                vec![win(1, "Gmail - Google Chrome")]
             },
         );
         assert!(src.is_empty());
-        assert!(!procs_called.get());
-        assert!(!wins_called.get());
-    }
-
-    #[test]
-    fn desktop_only_does_not_enumerate_windows() {
-        let wins_called = Cell::new(false);
-        let src = sources_from(
-            &[np(ZOOM_KEY, T, 0)],
-            || vec![proc_(5, ZOOM_EXE)],
-            || {
-                wins_called.set(true);
-                Vec::new()
-            },
-        );
-        assert_eq!(src, vec![Source { app: MeetingApp::Zoom, kind: SourceKind::Desktop }]);
-        assert!(!wins_called.get());
-    }
-
-    #[test]
-    fn dead_browser_does_not_enumerate_windows() {
-        let wins_called = Cell::new(false);
-        let src = sources_from(
-            &[np(CHROME_KEY, T, 0)],
-            || vec![proc_(5, r"C:\Windows\explorer.exe")],
-            || {
-                wins_called.set(true);
-                vec![win(5, "Meet - x")]
-            },
-        );
-        assert!(src.is_empty());
-        assert!(!wins_called.get());
-    }
-
-    #[test]
-    fn live_browser_enumerates_windows_and_resolves() {
-        let wins_called = Cell::new(false);
-        let src = sources_from(
-            &[np(CHROME_KEY, T, 0), pk(TEAMS_PFN, T, 0)],
-            || vec![proc_(20, CHROME_EXE), proc_(21, r"C:\WindowsApps\MSTeams\ms-teams.exe")],
-            || {
-                wins_called.set(true);
-                vec![win(20, "Reuni\u{00f3}n de Zoom - Google Chrome")]
-            },
-        );
+        // Las ventanas son la señal de los navegadores: se leen siempre.
         assert!(wins_called.get());
+        assert!(!procs_called.get());
+    }
+
+    #[test]
+    fn desktop_only() {
+        let src = sources_from(&[np(ZOOM_KEY, T, 0)], || vec![proc_(5, ZOOM_EXE)], Vec::new);
+        assert_eq!(src, vec![Source { app: MeetingApp::Zoom, kind: SourceKind::Desktop }]);
+    }
+
+    #[test]
+    fn dead_desktop_app_is_dropped() {
+        let src = sources_from(&[np(ZOOM_KEY, T, 0)], || vec![proc_(5, r"C:\Windows\explorer.exe")], Vec::new);
+        assert!(src.is_empty());
+    }
+
+    #[test]
+    fn desktop_with_mic_and_browser_title_both_count() {
+        let src = sources_from(
+            &[pk(TEAMS_PFN, T, 0)],
+            || vec![proc_(20, CHROME_EXE), proc_(21, r"C:\WindowsApps\MSTeams\ms-teams.exe")],
+            || vec![win(20, "Reuni\u{00f3}n de Zoom - Google Chrome")],
+        );
         assert_eq!(
             src,
             vec![
