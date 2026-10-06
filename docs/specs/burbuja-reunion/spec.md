@@ -292,6 +292,11 @@ grabación, la detiene sola cuando termina la llamada.
   - `CLAUDE.md` menciona el módulo `meeting_bubble/` en la tabla de módulos y una línea de reglas.
   - Evidencia: `rg -n "meeting_bubble|Burbuja de reunión" docs/REGLAS_AUDIO_GRABACION.md docs/UI_REGLAS.md CLAUDE.md` con hits en los tres.
 - **AC-14** — E2E: Julio corre `manual[2]` (Windows, MSIX) y `manual[3]` (macOS) de `verify.md` y observa lo descrito.
+- **AC-15** — Deuda de tipos saldada (agregado 2026-10-06; decisión de Julio tras la corrida `wf_d0b55566-ee9`):
+  - `npx tsc --noEmit` sale con exit 0 en todo el proyecto. En la base había 34 errores, todos en `*.test.ts(x)`; la lista exacta está en `plan.md` § Parte 0.
+  - Solo cambian los 8 archivos de test listados: ni código de producción ni aserciones debilitadas, y `npm run test` conserva el mismo número de tests verdes.
+  - Evidencia: `cd /c/maity_burbuja/frontend && npx tsc --noEmit` → exit 0, sin salida. `npm run test` → 0 failed, con ≥ 606 tests. En
+    `git diff -- '*.test.ts' '*.test.tsx'` ningún `expect(` borrado o relajado.
 
 ## Qué NO hacer
 - **No reactivar ni editar `meeting_detector/`**, ni bajar `DETECTOR_KILL_SWITCH`. No reusar `ProcessMonitor` para la señal: "proceso abierto" es justo el bug.
