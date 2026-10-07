@@ -178,6 +178,28 @@ fn has_meet_code(s: &str) -> bool {
     i == b.len() || !b[i].is_ascii_alphabetic()
 }
 
+/// `rest` (en minúsculas) es SOLO el sufijo que el navegador agrega al título
+/// de la página: `opera`, `google chrome`, `mozilla firefox`… o el de Edge con
+/// perfil (`personal - microsoft edge`, con un zero-width space entre las dos
+/// palabras). Así `Meet - Opera` es la página "Meet" y `Meet - notas` no.
+fn is_browser_suffix(rest: &str) -> bool {
+    const NAMES: [&str; 7] = [
+        "opera",
+        "google chrome",
+        "microsoft edge",
+        "brave",
+        "vivaldi",
+        "mozilla firefox",
+        "arc",
+    ];
+    let clean: String = rest.chars().filter(|c| *c != '\u{200b}').collect();
+    let clean = clean.trim();
+    NAMES.contains(&clean)
+        || clean
+            .strip_suffix(" - microsoft edge")
+            .is_some_and(|profile| !profile.is_empty() && !profile.contains(" - "))
+}
+
 /// Título completo de ventana de un navegador -> reunión web, si aplica.
 ///
 /// Desde la enmienda del 2026-10-06 basta el título (sin mic) para contar como
@@ -189,10 +211,13 @@ pub fn classify_browser_title(title: &str) -> Option<MeetingApp> {
     let t = title.trim().to_lowercase();
     // Meet titula la pestaña `Meet: abc-defg-hij` (formato vigente, visto en
     // Opera GX el 2026-10-06); `Meet - …`/`Meet – …` es el formato anterior.
-    let meet_rest = ["meet: ", "meet - ", "meet \u{2013} "]
+    let meet_rest = ["meet: ", "meet - ", "meet \u{2013} ", "meet \u{2014} "]
         .iter()
         .find_map(|p| t.strip_prefix(p));
-    if meet_rest.is_some_and(has_meet_code) {
+    // La página exactamente "Meet" (sin código) es la sala de espera mientras
+    // carga: dura ~8 s antes de que aparezca el código y Wispr ya la anuncia
+    // ahí (monitor de títulos, 2026-10-06). La portada es "Google Meet".
+    if t == "meet" || meet_rest.is_some_and(|r| has_meet_code(r) || is_browser_suffix(r)) {
         Some(MeetingApp::GoogleMeet)
     } else if t.contains("| microsoft teams") {
         Some(MeetingApp::TeamsWeb)
@@ -386,8 +411,28 @@ mod tests {
             "Meet: ab-defg-hij - Google Chrome",
             "Meet: abc-def-hij - Google Chrome",
             "Meet: 123-4567-890 - Google Chrome",
+            "meet.google.com/home?authuser=1&pageId=none - Opera",
+            "Meet the team - Docs - Google Chrome",
+            "Meet - notas - Opera",
+            "Meet - Mi perfil - Otra cosa - Microsoft\u{200b} Edge",
         ] {
             assert_eq!(classify_browser_title(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn browser_titles_meet_lobby_without_code() {
+        // Sala de espera cargando: la página se llama solo "Meet" (~8 s antes
+        // de que aparezca el código; Wispr la anuncia aquí).
+        for t in [
+            "Meet - Opera",
+            "Meet - Google Chrome",
+            "Meet \u{2014} Mozilla Firefox",
+            "Meet - Personal - Microsoft\u{200b} Edge",
+            "Meet - Microsoft Edge",
+            "Meet",
+        ] {
+            assert_eq!(classify_browser_title(t), Some(MeetingApp::GoogleMeet), "{t}");
         }
     }
 

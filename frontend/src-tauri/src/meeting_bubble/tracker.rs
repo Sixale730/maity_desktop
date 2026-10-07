@@ -18,6 +18,10 @@ pub const START_CONFIRM_TICKS: u32 = 2;
 pub const BROWSER_CONFIRM_TICKS: u32 = 1;
 /// Ausencia continua de fuente que termina la sesión de reunión.
 pub const SESSION_END_GRACE_MS: i64 = 60_000;
+/// Ausencia que termina una sesión de navegador SIN grabación propia: al
+/// re-entrar a la sala (misma pestaña) se vuelve a anunciar. Costo aceptado:
+/// volver de otra pestaña tras ≥ 5 s también la muestra (se encoge sola).
+pub const BROWSER_SESSION_END_MS: i64 = 5_000;
 /// Tiempo que el aviso `detected` espera antes de encogerse.
 pub const DETECTED_TIMEOUT_MS: i64 = 30_000;
 /// Tiempo que se muestra "Grabando esta reunión".
@@ -285,7 +289,15 @@ impl Tracker {
         // 2. Ausencia dentro de la sesión.
         if sources.is_empty() {
             let since = *sess.absent_since.get_or_insert(now_ms);
-            let deadline = since + SESSION_END_GRACE_MS;
+            // Navegador sin grabación propia: salir y volver a entrar (misma
+            // pestaña) es reunión nueva a los 5 s, como Wispr. Con grabación
+            // propia se conserva el `ending` de 60 s (protege el auto-stop).
+            let grace = if sess.kind == SourceKind::Browser && !(owned && active) {
+                BROWSER_SESSION_END_MS
+            } else {
+                SESSION_END_GRACE_MS
+            };
+            let deadline = since + grace;
             if now_ms >= deadline {
                 if owned && active {
                     actions.push(TrackerAction::AutoStop { app: sess.app });
@@ -426,20 +438,54 @@ mod tests {
         assert_eq!(t.state().source.as_deref(), Some("browser"));
     }
 
+    fn ended(out: &TickOutput) -> bool {
+        out.actions
+            .iter()
+            .any(|a| matches!(a, TrackerAction::SessionEnded { .. }))
+    }
+
     #[test]
-    fn browser_session_still_waits_60s_to_end() {
+    fn browser_reentry_after_5s_announces_again() {
         let mut t = Tracker::new();
         t.tick(&[meet()], RecordingPhase::Idle, false, T0);
-        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 2_000);
-        assert!(!out
-            .actions
-            .iter()
-            .any(|a| matches!(a, TrackerAction::SessionEnded { .. })));
-        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 2_000 + SESSION_END_GRACE_MS);
+        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 1_000);
+        assert!(!ended(&out));
+        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 1_000 + BROWSER_SESSION_END_MS);
+        assert!(ended(&out));
+        let out = t.tick(&[meet()], RecordingPhase::Idle, false, T0 + 7_000);
+        assert_eq!(announced(&out), Some(AnnounceKind::Offered));
+    }
+
+    #[test]
+    fn browser_short_absence_does_not_reannounce() {
+        let mut t = Tracker::new();
+        t.tick(&[meet()], RecordingPhase::Idle, false, T0);
+        t.tick(&[], RecordingPhase::Idle, false, T0 + 1_000);
+        let out = t.tick(&[meet()], RecordingPhase::Idle, false, T0 + 4_000);
+        assert_eq!(announced(&out), None);
+    }
+
+    #[test]
+    fn browser_owned_recording_keeps_60s_ending() {
+        let mut t = Tracker::new();
+        t.tick(&[meet()], RecordingPhase::Recording, true, T0);
+        t.tick(&[], RecordingPhase::Recording, true, T0 + 1_000);
+        assert_eq!(t.state().phase, BubblePhase::Ending);
+        assert_eq!(t.state().ends_at_ms, Some(T0 + 1_000 + SESSION_END_GRACE_MS));
+        let out = t.tick(&[], RecordingPhase::Recording, true, T0 + 10_000);
+        assert!(out.actions.is_empty());
+        let out = t.tick(&[], RecordingPhase::Recording, true, T0 + 1_000 + SESSION_END_GRACE_MS);
         assert!(out
             .actions
             .iter()
-            .any(|a| matches!(a, TrackerAction::SessionEnded { .. })));
+            .any(|a| matches!(a, TrackerAction::AutoStop { .. })));
+    }
+
+    #[test]
+    fn desktop_session_still_waits_60s_to_end() {
+        let mut t = detected_tracker();
+        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 4_000 + BROWSER_SESSION_END_MS);
+        assert!(!ended(&out));
     }
 
     #[test]
