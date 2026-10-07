@@ -309,6 +309,13 @@ windows = { version = "0.58", features = [
     # GetTickCount. user32/kernel32, de sistema.
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_SystemInformation",
+    # Burbuja de reunión (meeting_bubble/signal_windows.rs): EnumWindows +
+    # IsWindowVisible + GetWindowThreadProcessId + GetWindowTextW para ver si un
+    # navegador con el mic abierto tiene una ventana de Meet/Teams/Zoom web. user32.
+    "Win32_UI_WindowsAndMessaging",
+    # Despertar de la burbuja (meeting_bubble/title_hook_windows.rs):
+    # SetWinEventHook(EVENT_OBJECT_NAMECHANGE) fuera de proceso. user32.
+    "Win32_UI_Accessibility",
 ] }
 # Lectura/escritura del registro de Windows para detectar y limpiar la instalación
 # rival (NSIS de descarga directa) cuando Maity corre bajo MSIX/Store. Ver rival_install.rs.

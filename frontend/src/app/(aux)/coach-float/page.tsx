@@ -20,6 +20,8 @@ import { AudioLevelBars } from '@/components/audio/AudioLevelBars';
 import { trackAux } from '@/lib/auxAnalytics';
 import { TauriEvent } from '@/lib/tauri-events';
 import { useAuxThemeSync } from '@/lib/auxTheme';
+import { useMeetingBubble } from '@/components/meeting-bubble/useMeetingBubble';
+import { MeetingBubbleBar } from '@/components/meeting-bubble/MeetingBubbleBar';
 
 type TipFeedback = 'like' | 'dislike' | null;
 
@@ -215,6 +217,26 @@ export default function CoachFloatPage() {
   // `drawer_auto_closed` cuando el cierre es no-op (drawer ya estaba cerrado).
   const drawerOpenRef = useRef(false);
   useEffect(() => { drawerOpenRef.current = drawerOpen; }, [drawerOpen]);
+
+  // Burbuja de reunión (meeting_bubble/): con estado ≠ idle la barra muestra
+  // MeetingBubbleBar en lugar de los controles. Con el drawer cerrado la
+  // ventana pasa al layout "meeting" (440×76); con el drawer abierto no cambia
+  // de tamaño. Al volver a idle se restaura bar/drawer. Todo por comando Rust
+  // (no hay ACL para setSize desde JS).
+  const bubble = useMeetingBubble();
+  const bubbleActive = bubble.state.phase !== 'idle';
+  const bubbleWasActiveRef = useRef(false);
+  useEffect(() => {
+    if (bubbleActive) {
+      bubbleWasActiveRef.current = true;
+      if (!drawerOpen) {
+        invoke('coach_float_set_layout', { layout: 'meeting' }).catch(console.error);
+      }
+    } else if (bubbleWasActiveRef.current) {
+      bubbleWasActiveRef.current = false;
+      invoke('coach_float_set_layout', { layout: drawerOpen ? 'drawer' : 'bar' }).catch(console.error);
+    }
+  }, [bubbleActive, drawerOpen]);
 
   useEffect(() => {
     const subs = createSubscriptionGroup();
@@ -651,6 +673,17 @@ export default function CoachFloatPage() {
         }}
         data-tauri-drag-region
       >
+        {bubbleActive ? (
+          <MeetingBubbleBar
+            state={bubble.state}
+            onStart={() => void bubble.start()}
+            onDismiss={() => void bubble.dismiss()}
+            onKeepRecording={() => void bubble.keepRecording()}
+            busy={bubble.busy}
+            error={bubble.error}
+          />
+        ) : (
+        <>
         {/* 1. Logo Maity + dot rec — iter 12: ahora es <button> que abre el
             drawer. Antes era un <div pointer-events-none> que solo era visual.
             El hover:scale-105 da feedback de clickeable sin agregar bg.
@@ -820,6 +853,8 @@ export default function CoachFloatPage() {
         >
           <X className="w-3 h-3" />
         </button>
+        </>
+        )}
 
         {/* Error inline (overlay debajo del modal, fuera del flow horizontal) */}
         {errorMsg && (

@@ -48,6 +48,7 @@ pub mod events;
 pub mod file_export;
 pub mod llm;
 pub mod logging;
+pub mod meeting_bubble;
 pub mod meeting_detector;
 pub mod scheduled_recording;
 pub mod notifications;
@@ -1526,6 +1527,16 @@ pub fn run() {
                 }
             });
 
+            // Burbuja de reunión (mic en uso): loop de 2 s que avisa al
+            // coach-float cuando una app de reunión usa el micrófono. Es
+            // independiente del detector viejo y de DETECTOR_KILL_SWITCH; tiene
+            // su propio MEETING_BUBBLE_KILL_SWITCH y sus gates (preferencia,
+            // sesión, registro) por tick. Estado en un singleton del módulo,
+            // sin `manage`. Reglas: docs/REGLAS_AUDIO_GRABACION.md § Burbuja de
+            // reunión (mic en uso).
+            log::info!("Initializing meeting bubble service...");
+            meeting_bubble::service::spawn(_app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1799,6 +1810,11 @@ pub fn run() {
             meeting_detector::commands::set_meeting_detector_enabled,
             meeting_detector::commands::set_meeting_auto_record,
             meeting_detector::commands::get_monitored_apps_status,
+            // Burbuja de reunión (mic en uso) — meeting_bubble/
+            meeting_bubble::commands::meeting_bubble_get_state,
+            meeting_bubble::commands::meeting_bubble_start_recording,
+            meeting_bubble::commands::meeting_bubble_dismiss,
+            meeting_bubble::commands::meeting_bubble_keep_recording,
             // Scheduled recording commands (grabación programada por jornada)
             scheduled_recording::commands::get_scheduled_recording_settings,
             scheduled_recording::commands::set_scheduled_recording_settings,
@@ -1853,6 +1869,8 @@ pub fn run() {
             coach::commands::device_picker_select,
             coach::commands::coach_float_stop_recording,
             coach::commands::coach_float_set_size,
+            // Layout del coach-float por ancla abajo-centro: bar | drawer | meeting (burbuja de reunión)
+            coach::commands::coach_float_set_layout,
             // Recording widget (mini ventana always-on-top con controles de grabación)
             audio::recording_widget::open_recording_widget,
             audio::recording_widget::close_recording_widget,

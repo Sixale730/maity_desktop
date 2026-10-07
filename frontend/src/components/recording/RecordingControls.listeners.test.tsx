@@ -130,7 +130,8 @@ describe('RecordingControls — listener subscription', () => {
   });
 
   it('immediately unsubscribes if cleanup runs before async listen() resolves (cancelled flag)', async () => {
-    let resolveListen: ((unsub: () => void) => void) | null = null;
+    // `as` evita que TS estreche a `null`: se asigna dentro de un closure.
+    let resolveListen = null as ((unsub: () => void) => void) | null;
     const unsubMock = vi.fn();
 
     listenMock.mockImplementation(

@@ -72,6 +72,10 @@ export const TELEMETRY_EVENTS = {
   //    logging/telemetry/window_shown.rs; #fixes-pre-0262, desde 0.2.62) ──
   APP_WINDOW_SHOWN: 'app.window_shown',
 
+  // ── Burbuja de reunión (emisor: Rust, meeting_bubble/) ──
+  MEETING_DETECTED: 'meeting.detected',
+  MEETING_BUBBLE_ACTION: 'meeting.bubble_action',
+
   // ── Guardado post-grabación (emisor: recordingLogService, outbox recording_logs) ──
   MEETING_ID_GENERATED: 'meeting_id_generated', // legacy
   BUFFER_FLUSH_COMPLETED: 'buffer_flush_completed', // legacy
