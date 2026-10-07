@@ -44,6 +44,17 @@ use crate::logging::telemetry::status::TelemetryStatus;
 
 /// Periodo de lectura de la señal.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(2);
+/// Piso entre lecturas cuando el hook de títulos despierta el loop: una ráfaga
+/// de cambios de título no dispara N lecturas seguidas.
+pub const WAKE_MIN_GAP: Duration = Duration::from_millis(250);
+
+/// Despertador del loop. En Windows lo toca `title_hook_windows` cuando un
+/// título nuevo es de reunión; `notify_one` guarda el permiso si el loop no
+/// está esperando, así que no se pierde un evento entre lecturas.
+pub(crate) fn wake() -> &'static tokio::sync::Notify {
+    static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
 
 /// Label de la ventana del coach-float (privado en `coach/commands.rs`; se
 /// duplica aquí a propósito para no ampliar la API de `coach`).
@@ -339,6 +350,10 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         run_loop(app).await;
     });
+    #[cfg(target_os = "windows")]
+    if !MEETING_BUBBLE_KILL_SWITCH {
+        super::title_hook_windows::spawn();
+    }
 }
 
 async fn run_loop<R: Runtime>(app: AppHandle<R>) {
@@ -346,9 +361,20 @@ async fn run_loop<R: Runtime>(app: AppHandle<R>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     info!("meeting_bubble: servicio iniciado (cada {:?})", TICK_INTERVAL);
     let svc = service();
+    let mut last_tick = std::time::Instant::now();
 
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = wake().notified() => {
+                let since = last_tick.elapsed();
+                if since < WAKE_MIN_GAP {
+                    tokio::time::sleep(WAKE_MIN_GAP - since).await;
+                }
+            }
+        }
+        let tick_started = std::time::Instant::now();
+        last_tick = tick_started;
 
         if MEETING_BUBBLE_KILL_SWITCH {
             info!("meeting_bubble: MEETING_BUBBLE_KILL_SWITCH activo; el servicio termina");
@@ -397,10 +423,14 @@ async fn run_loop<R: Runtime>(app: AppHandle<R>) {
 
         if out.changed {
             if should_open_window(state.phase, coach_float_shown(&app)) {
-                if let Err(e) =
-                    crate::coach::commands::open_floating_coach_without_focus(app.clone()).await
+                let opening = std::time::Instant::now();
+                match crate::coach::commands::open_floating_coach_without_focus(app.clone()).await
                 {
-                    warn!("meeting_bubble: no se pudo abrir el coach-float: {}", e);
+                    Ok(()) => info!(
+                        "meeting_bubble: coach-float abierto en {} ms",
+                        opening.elapsed().as_millis()
+                    ),
+                    Err(e) => warn!("meeting_bubble: no se pudo abrir el coach-float: {}", e),
                 }
             }
             emit_state(&app, &state);
@@ -410,10 +440,11 @@ async fn run_loop<R: Runtime>(app: AppHandle<R>) {
             match action {
                 TrackerAction::Announced { app: meeting, kind, bubble } => {
                     info!(
-                        "meeting_bubble: reunión detectada app={} kind={:?} bubble={:?}",
+                        "meeting_bubble: reunión detectada app={} kind={:?} bubble={:?} tick_ms={}",
                         meeting.label(),
                         kind,
-                        bubble
+                        bubble,
+                        tick_started.elapsed().as_millis()
                     );
                     emit_detected(&app, meeting, kind, bubble).await;
                 }
