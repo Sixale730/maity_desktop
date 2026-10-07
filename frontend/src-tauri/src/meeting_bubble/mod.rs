@@ -17,6 +17,8 @@ pub mod commands;
 pub mod ownership;
 pub mod service;
 pub mod signal;
+#[cfg(target_os = "windows")]
+mod title_hook_windows;
 pub mod tracker;
 
 /// Kill-switch compilado de la burbuja de reunión.

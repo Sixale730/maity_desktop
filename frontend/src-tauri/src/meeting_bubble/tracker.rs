@@ -10,8 +10,12 @@ use serde::Serialize;
 use super::classify::MeetingApp;
 use crate::audio::recording_phase::RecordingPhase;
 
-/// Lecturas consecutivas con fuente activa para confirmar una reunión.
+/// Lecturas consecutivas con fuente activa para confirmar una reunión de
+/// escritorio (el mic en uso parpadea al abrir/cerrar la llamada).
 pub const START_CONFIRM_TICKS: u32 = 2;
+/// Un título de navegador con código de sala no parpadea: basta una lectura
+/// (paridad con Wispr, que la anuncia en cuanto entras a la sala de espera).
+pub const BROWSER_CONFIRM_TICKS: u32 = 1;
 /// Ausencia continua de fuente que termina la sesión de reunión.
 pub const SESSION_END_GRACE_MS: i64 = 60_000;
 /// Tiempo que el aviso `detected` espera antes de encogerse.
@@ -141,6 +145,14 @@ fn pick_source(sources: &[Source]) -> Option<Source> {
         .copied()
 }
 
+/// Lecturas consecutivas que pide cada tipo de fuente antes de anunciar.
+fn confirm_ticks(kind: SourceKind) -> u32 {
+    match kind {
+        SourceKind::Desktop => START_CONFIRM_TICKS,
+        SourceKind::Browser => BROWSER_CONFIRM_TICKS,
+    }
+}
+
 impl Tracker {
     pub fn new() -> Self {
         Self {
@@ -243,10 +255,13 @@ impl Tracker {
             self.consecutive = 0;
         } else {
             self.consecutive = self.consecutive.saturating_add(1);
+            let consecutive = self.consecutive;
             match self.session.as_mut() {
                 Some(sess) => sess.absent_since = None,
-                None if self.consecutive >= START_CONFIRM_TICKS => {
-                    if let Some(src) = pick_source(sources) {
+                None => {
+                    if let Some(src) = pick_source(sources)
+                        .filter(|s| consecutive >= confirm_ticks(s.kind))
+                    {
                         self.session = Some(Session {
                             app: src.app,
                             kind: src.kind,
@@ -255,7 +270,6 @@ impl Tracker {
                         });
                     }
                 }
-                None => {}
             }
         }
 
@@ -304,7 +318,7 @@ impl Tracker {
 
         // 5. Anuncio único por sesión (se pospone en Starting/Stopping).
         if !sess.announced
-            && self.consecutive >= START_CONFIRM_TICKS
+            && self.consecutive >= confirm_ticks(sess.kind)
             && !matches!(phase, RecordingPhase::Starting | RecordingPhase::Stopping)
         {
             sess.announced = true;
@@ -400,6 +414,32 @@ mod tests {
         assert_eq!(st.source.as_deref(), Some("desktop"));
         assert_eq!(st.ends_at_ms, Some(T0 + 2_000 + DETECTED_TIMEOUT_MS));
         assert_eq!(st.seq, 1);
+    }
+
+    #[test]
+    fn browser_title_announces_on_first_tick() {
+        let mut t = Tracker::new();
+        let out = t.tick(&[meet()], RecordingPhase::Idle, false, T0);
+        assert!(out.changed);
+        assert_eq!(announced(&out), Some(AnnounceKind::Offered));
+        assert_eq!(t.state().app.as_deref(), Some("Google Meet"));
+        assert_eq!(t.state().source.as_deref(), Some("browser"));
+    }
+
+    #[test]
+    fn browser_session_still_waits_60s_to_end() {
+        let mut t = Tracker::new();
+        t.tick(&[meet()], RecordingPhase::Idle, false, T0);
+        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 2_000);
+        assert!(!out
+            .actions
+            .iter()
+            .any(|a| matches!(a, TrackerAction::SessionEnded { .. })));
+        let out = t.tick(&[], RecordingPhase::Idle, false, T0 + 2_000 + SESSION_END_GRACE_MS);
+        assert!(out
+            .actions
+            .iter()
+            .any(|a| matches!(a, TrackerAction::SessionEnded { .. })));
     }
 
     #[test]
