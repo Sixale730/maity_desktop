@@ -74,6 +74,18 @@ La píldora de grabación y el banner "no se detectó micrófono" (`app/(main)/p
 - El contenedor externo lleva **`pointer-events-none`** (el gradiente es decorativo) y el wrapper interior interactivo lleva **`pointer-events-auto`** → solo la píldora/banner reciben clics, el gradiente nunca bloquea al Sidebar ni al contenido del dashboard.
 - La píldora interior se desplaza con `marginLeft` (`4rem`/`16rem` según `sidebarCollapsed`) para quedar en el área de contenido; sus dropdowns (`InlineDeviceSelector`, `z-[60]`) abren hacia arriba sin solaparse con el Sidebar.
 
+## Coach-float: ancla abajo-centro, crecimiento hacia arriba y layout `meeting` (oct-2026)
+
+La burbuja de reunión (`docs/REGLAS_AUDIO_GRABACION.md` § Burbuja de reunión) vive en el `coach-float`, no en una ventana nueva (RAM en equipos de ≤ 8 GB). Reglas de geometría (`coach/float_geometry.rs`, puro, + `coach/commands.rs`):
+
+- **Ancla por defecto = centro horizontal del `work_area` del monitor primario** (`Monitor::work_area()`, no el tamaño total), con el borde inferior 12 px lógicos sobre el área de trabajo.
+- **TODA apertura y TODO cambio de tamaño colocan la ventana con esa ancla** (centro horizontal + borde inferior, con clamp al área de trabajo): el drawer y la burbuja **crecen hacia arriba** sin moverse de su ancla inferior.
+- **Posición arrastrada**: se persiste como ancla en `widget-preferences.json` (clave `coach_float_anchor`) y se respeta si cae dentro de algún monitor; si no, ancla por defecto. Los movimientos programáticos (ventana de gracia `PROGRAMMATIC_MOVE_GRACE_MS`) **no pisan** el ancla guardada.
+- **Layouts** por `coach_float_set_layout { layout: "bar" | "drawer" | "meeting" }`; `coach_float_set_size {drawer}` queda como envoltura compatible. `bar` = 352×76 (no meter texto de ancho variable ni bajar ese ancho), `drawer` = 420 de alto, **`meeting` = 440×76, el ÚNICO lugar con texto variable** (nombre de la app, cuenta regresiva). Con el drawer abierto la burbuja no cambia el tamaño.
+- **Apertura sin foco**: la burbuja abre el coach-float compacto con `.focused(false)` y **sin `set_focus()`** (`open_floating_coach_without_focus`) para no robarle el foco a la llamada. No llamar `set_focus()` en la ruta de la burbuja.
+- **`setSize`/`setPosition` desde JS NO están permitidos por ACL**: todo redimensionado o posicionado va por comando Rust.
+- UI de la burbuja con CSS puro (keyframes de ancho/opacidad), sin framer-motion; el grafo aux no puede alcanzar supabase/platformLogger/sonner/contexts (la telemetría de la burbuja sale de Rust).
+
 ## Header del Sidebar
 
 - **Logo (`components/shared/Logo.tsx`):** rama no-colapsada muestra `/logo-collapsed.png` (28×28) + wordmark "Maity" con `text-foreground` (respeta la paleta del tema). NO usar la vieja píldora con `bg-[#f0f2fe]`/`dark:bg-blue-900/30` (fondo azul que no combina). Sigue siendo `DialogTrigger` → abre "Acerca de".

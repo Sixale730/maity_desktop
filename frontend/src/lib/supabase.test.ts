@@ -110,7 +110,7 @@ describe('cliente Supabase: ruteo de schema (issue #70)', () => {
   });
 
   it("el default del cliente es 'public', no 'maity'", async () => {
-    const createClient = vi.fn(() => ({}));
+    const createClient = vi.fn((..._args: unknown[]) => ({}));
     vi.doMock('@supabase/supabase-js', () => ({ createClient }));
 
     const { supabase } = await import('./supabase');

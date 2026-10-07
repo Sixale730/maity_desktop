@@ -97,7 +97,7 @@ function importsOf(file: string): { internal: string[]; external: string[] } {
 function reachable(entries: string[]): { files: Map<string, string>; externals: Map<string, string> } {
   const files = new Map<string, string>(); // file → quién lo importó primero
   const externals = new Map<string, string>(); // spec → archivo que lo importa
-  const stack = entries.map((e) => [e, '<entry>'] as const);
+  const stack: Array<readonly [string, string]> = entries.map((e) => [e, '<entry>'] as const);
   while (stack.length) {
     const [file, from] = stack.pop()!;
     if (files.has(file)) continue;

@@ -126,6 +126,14 @@ pub const CLOUD_SYNC_STATUS_CHANGED: &str = "cloud-sync-status-changed";
 pub const MEETING_DETECTED: &str = "meeting-detected";
 pub const START_RECORDING_FROM_DETECTOR: &str = "start-recording-from-detector";
 
+// ── Burbuja de reunión (meeting_bubble/, mic en uso) ────────────────────────
+/// Estado de la burbuja. SOLO `emit_to("coach-float", …)`, nunca broadcast (un
+/// broadcast del detector viejo montó N diálogos e inició 5 grabaciones).
+/// Payload: `meeting_bubble::tracker::BubbleState` =
+/// `{ phase: "idle"|"detected"|"recording_confirm"|"ending", app: string|null,
+/// source: "desktop"|"browser"|null, endsAtMs: number|null, seq: number }`.
+pub const MEETING_BUBBLE_STATE: &str = "meeting-bubble-state";
+
 // ── Grabación programada (scheduler) ────────────────────────────────────────
 pub const SCHEDULED_RECORDING_STATUS: &str = "scheduled-recording-status";
 pub const SCHEDULED_RECORDING_SKIPPED: &str = "scheduled-recording-skipped";

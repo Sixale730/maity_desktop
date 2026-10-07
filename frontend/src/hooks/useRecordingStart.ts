@@ -26,8 +26,14 @@ import { DEFAULT_TRANSCRIPTION_PROVIDER } from '@/lib/transcription-providers';
 import { LIVE_TRANSCRIPTION_DISABLED } from '@/lib/liveTranscriptionSwitch';
 
 
+/** Origen opcional del arranque (p. ej. la burbuja de reunión). Sin él: 'manual'. */
+export interface RecordingStartOptions {
+  trigger?: string;
+  meetingName?: string;
+}
+
 interface UseRecordingStartReturn {
-  handleRecordingStart: () => Promise<void>;
+  handleRecordingStart: (opts?: RecordingStartOptions) => Promise<void>;
   isAutoStarting: boolean;
 }
 
@@ -365,7 +371,8 @@ export function useRecordingStart(
   }, [getErrorToastTitle, showModal, setStatus]);
 
   // Handle manual recording start (from button click)
-  const handleRecordingStart = useCallback(async () => {
+  const handleRecordingStart = useCallback(async (opts?: RecordingStartOptions) => {
+    const effectiveTrigger = opts?.trigger ?? 'manual';
     if (isStartingRef.current) {
       logger.debug('[recording] Start already in progress, ignoring click');
       return;
@@ -380,12 +387,12 @@ export function useRecordingStart(
 
       const transcriptionStatus = await checkTranscriptionReady();
       if (!transcriptionStatus.ready) {
-        handleTranscriptionNotReady(transcriptionStatus, 'home_page');
+        handleTranscriptionNotReady(transcriptionStatus, opts?.trigger ?? 'home_page');
         return;
       }
 
       logger.debug(`${provider} ready - starting recording flow`);
-      await startRecordingFlow('manual');
+      await startRecordingFlow(effectiveTrigger, opts?.meetingName);
     } catch (error) {
       console.error('Failed to start recording:', error);
       setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to start recording');

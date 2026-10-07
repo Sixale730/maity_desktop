@@ -278,7 +278,7 @@ describe('CircuitBreaker', () => {
   });
 
   it('transiciona a "half-open" después del reset timeout', async () => {
-    const fn = vi.fn(async () => {
+    const fn = vi.fn<() => Promise<string>>(async () => {
       throw new Error('boom');
     });
     const cb = new CircuitBreaker(fn, { failureThreshold: 2, resetTimeout: 1000 });
@@ -307,7 +307,7 @@ describe('CircuitBreaker', () => {
   });
 
   it('reset() regresa el estado a closed y limpia contador', async () => {
-    const fn = vi.fn(async () => {
+    const fn = vi.fn<() => Promise<string>>(async () => {
       throw new Error('boom');
     });
     const cb = new CircuitBreaker(fn, { failureThreshold: 2 });

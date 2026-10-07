@@ -17,14 +17,19 @@ import {
   type MinutaDecision,
 } from '../services/conversations.service';
 
-const minimalMinutes = (overrides: Partial<MeetingMinutesData> = {}): MeetingMinutesData =>
+// Fixture legacy a propósito: los overrides usan formatos viejos (p. ej. acciones.concretas) que el normalizador debe aceptar.
+const minimalMinutes = (overrides: Partial<Record<keyof MeetingMinutesData, unknown>> = {}): MeetingMinutesData =>
   ({
     decisiones: [],
     acciones: { concretas: [], seguimiento: undefined as never },
     acciones_incompletas: [],
     efectividad: undefined,
     ...overrides,
-  }) as MeetingMinutesData;
+  }) as unknown as MeetingMinutesData;
+
+// Fixture legacy a propósito: objetos parciales de próxima reunión (formato viejo).
+const legacyProxima = (v: object) =>
+  v as unknown as Parameters<typeof getProximaReunionDisplay>[0];
 
 describe('constants', () => {
   it('COMPONENT_DISPLAY_NAMES mapea las 5 métricas de efectividad §7', () => {
@@ -340,29 +345,29 @@ describe('getProximaReunionDisplay', () => {
   });
 
   it('concatena fecha + hora + lugar', () => {
-    const result = getProximaReunionDisplay({ fecha: '2026-05-10', hora: '15:00', lugar: 'Oficina' });
+    const result = getProximaReunionDisplay(legacyProxima({ fecha: '2026-05-10', hora: '15:00', lugar: 'Oficina' }));
     expect(result).toBe('2026-05-10 15:00 Oficina');
   });
 
   it('omite campos con "no especificado"', () => {
-    const result = getProximaReunionDisplay({
+    const result = getProximaReunionDisplay(legacyProxima({
       fecha: '2026-05-10',
       hora: 'No especificada',
       lugar: 'Oficina',
-    });
+    }));
     expect(result).toBe('2026-05-10 Oficina');
   });
 
   it('incluye propósito con guión', () => {
-    const result = getProximaReunionDisplay({ fecha: '2026-05-10', proposito: 'Cierre' });
+    const result = getProximaReunionDisplay(legacyProxima({ fecha: '2026-05-10', proposito: 'Cierre' }));
     expect(result).toBe('2026-05-10 — Cierre');
   });
 
   it('retorna null si todos los campos son "no especificado"', () => {
-    const result = getProximaReunionDisplay({
+    const result = getProximaReunionDisplay(legacyProxima({
       fecha: 'No especificada',
       hora: 'No especificada',
-    });
+    }));
     expect(result).toBeNull();
   });
 });
