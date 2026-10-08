@@ -37,7 +37,7 @@ Los post-mortems y reglas detalladas viven en `docs/`. **Antes de modificar cód
 | Telemetría (catálogo, heartbeats, mem_sampler, bundle de incidente) | `docs/TELEMETRIA.md` |
 | Auditoría de recursos sep-2026 (hallazgos #NN) | `docs/AUDITORIA_RECURSOS_2026-09-02.md` |
 | Plan de migración a transcripción por lote (fases F0-F6 + estado) | `docs/PLAN_MIGRACION_LOTE.md` |
-| Experimentos de STT: qué se midió, qué falta, qué se descartó (modelos, decoders, hilos) | `docs/BENCHMARKS_STT.md` |
+| Experimentos de STT: qué se midió, qué falta, qué se descartó (modelos, decoders, hilos); reporte de P1 (Ultra contra v3) en `docs/BENCHMARK_STT_ULTRA_2026-10.md` | `docs/BENCHMARKS_STT.md` |
 | Parakeet en Handy y Meetily, mediciones de CPU/RAM del lote y plan del hotfix 0.2.64 | `docs/INVESTIGACION_PARAKEET_HANDY_MEETILY.md` |
 
 ## Skills (Slash Commands)

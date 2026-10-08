@@ -1,0 +1,124 @@
+{
+ "v3_reexport_vs_app::decoder_joint-model.int8.onnx": {
+  "n_a": 29,
+  "n_b": 29,
+  "comunes": 29,
+  "identicos": 29,
+  "solo_a": 0,
+  "solo_b": 0,
+  "max_abs_diff_distintos": 0.0
+ },
+ "v3_reexport_vs_app::encoder-model.int8.onnx": {
+  "n_a": 1229,
+  "n_b": 1229,
+  "comunes": 524,
+  "identicos": 483,
+  "solo_a": 705,
+  "solo_b": 705,
+  "max_abs_diff_distintos": 174.0
+ },
+ "ultra_vs_v3_fp32::decoder_joint-model.onnx": {
+  "n_a": 13,
+  "n_b": 13,
+  "comunes": 13,
+  "identicos": 0,
+  "solo_a": 0,
+  "solo_b": 0,
+  "max_abs_diff_distintos": 0.031403958797454834
+ },
+ "ultra_vs_v3_fp32::encoder-model.onnx": {
+  "n_a": 612,
+  "n_b": 612,
+  "comunes": 612,
+  "identicos": 0,
+  "solo_a": 0,
+  "solo_b": 0,
+  "max_abs_diff_distintos": 1.5310211181640625
+ },
+ "safetensors_v3_vs_ultra": {
+  "comunes": 723,
+  "distintos": 651,
+  "cambio_relativo_mediana": 0.0037506272177027767,
+  "cambio_relativo_max": 0.3090488343160806
+ },
+ "v3_reexport_vs_app::encoder_por_contenido": {
+  "inicializadores_reexport": 1229,
+  "inicializadores_app": 1229,
+  "iguales_por_contenido": 1204,
+  "solo_reexport_por_tipo": {
+   "<f41d": 24,
+   "<f40d": 1
+  },
+  "ops_iguales": false,
+  "ops_diff": {
+   "Constant": [
+    1813,
+    1661
+   ],
+   "Cast": [
+    442,
+    426
+   ],
+   "Expand": [
+    19,
+    2
+   ],
+   "Floor": [
+    0,
+    3
+   ],
+   "Reshape": [
+    312,
+    295
+   ],
+   "Sub": [
+    5,
+    2
+   ],
+   "ConstantOfShape": [
+    68,
+    51
+   ],
+   "Range": [
+    5,
+    1
+   ],
+   "Unsqueeze": [
+    396,
+    328
+   ],
+   "Mul": [
+    759,
+    733
+   ],
+   "Concat": [
+    238,
+    221
+   ],
+   "Equal": [
+    18,
+    1
+   ],
+   "Shape": [
+    228,
+    175
+   ],
+   "Where": [
+    90,
+    73
+   ],
+   "Add": [
+    208,
+    205
+   ],
+   "Less": [
+    5,
+    1
+   ],
+   "Gather": [
+    185,
+    149
+   ]
+  }
+ }
+}

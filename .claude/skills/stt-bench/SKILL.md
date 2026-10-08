@@ -31,7 +31,8 @@ Existe porque en octubre de 2026 se buscó un experimento ya corrido (Ultra cont
 |---|---|
 | Registro de experimentos, pendientes y decisiones | `docs/BENCHMARKS_STT.md` |
 | Scripts y resultados por experimento | `scripts/stt_bench/<fecha>_<tema>/` |
-| Réplica en Python del pipeline de la app (mel → encoder → decoder, con los dos decoders) | `scripts/stt_bench/2026-10-05_hilos_spinning/pk.py` |
+| **Arnés de calidad (WER)**: réplica del camino de LOTE (compuerta, troceo, pico, mel, encoder, decoders actual/TDT, `clean_transcription`), preparación de datos, export de modelos y análisis con bootstrap | `scripts/stt_bench/2026-10-05_ultra_vs_v3/` (ver § Reproducir P1) |
+| Réplica mínima para hilos/CPU (sin compuerta, decoder TDT con tope 3) | `scripts/stt_bench/2026-10-05_hilos_spinning/pk.py` |
 | Investigación de fondo, mediciones del 2026-10-05 y revisión de expertos | `docs/INVESTIGACION_PARAKEET_HANDY_MEETILY.md` |
 | A/B de julio (DirectML contra CPU) | `docs/AB_PARAKEET_EP_2026-07-20.md` |
 
@@ -75,10 +76,10 @@ Revisado el 2026-10-05. Antes de usar uno, confirma licencia y tamaño en su fic
 |---|---|---|---|---|
 | FLEURS `es_419` (test) | Frases leídas, español latinoamericano | Comprobar el arnés: v3 publica 3.45 % y Ultra 2.72 % de WER en español, ambos en precisión completa | CC BY 4.0 | Verificado |
 | CIEMPIESS Test (`ciempiess/ciempiess_test`) | Radio mexicana: conversación espontánea entre conductor e invitados, 8 h, acento del centro de México | **El público más parecido a nuestro uso** | CC BY-SA 4.0 | Verificado |
-| Common Voice español, subconjunto México | Frases leídas por voluntarios con micrófonos caseros | Variedad de micrófonos y voces | CC0. Desde 2025 se baja de Mozilla Data Collective, no de Hugging Face | Verificado que existe; revisar tamaño |
+| Common Voice español, subconjunto México | Frases leídas por voluntarios con micrófonos caseros | Variedad de micrófonos y voces | CC0. La fuente oficial (Mozilla Data Collective) pide cuenta y el paquete español pesa 52 GB; P1 usó el espejo `fsicoli/common_voice_17_0` (test: 690 audios con acento México) | Usado en P1 (espejo de terceros) |
 | CoVoST-2 español | Derivado de Common Voice | v3 publica 3.41 % | CC0 | Cifra verificada |
 | MLS español | Audiolibros | v3 publica 4.39 %. Poco parecido a una junta | CC BY 4.0 | Cifra verificada |
-| MUSAN (ruido) mezclado sobre los anteriores | Ruido de fondo a relaciones señal/ruido fijas | Donde Ultra dice mejorar más; se parece a una oficina | CC BY 4.0 | Licencia de memoria, sin verificar |
+| MUSAN (ruido) mezclado sobre los anteriores | Ruido de fondo a relaciones señal/ruido fijas | Donde Ultra dice mejorar más; se parece a una oficina | CC BY 4.0 (verificado en OpenSLR 17). Espejo rápido: `openslr.elda.org` | Usado en P1 (`noise/`, 930 archivos) |
 | TEDx Spanish (OpenSLR 67) | Charlas, mayoría de hablantes mexicanos | Habla espontánea larga | CC BY-NC-ND 4.0: no comercial | De memoria, sin verificar |
 | Google LatAm (OpenSLR 71–76) | Frases leídas por país; no incluye México | Acentos de Chile, Colombia, Perú, Venezuela, Argentina | CC BY-SA 4.0 | De memoria, sin verificar |
 | Fisher / CALLHOME español | Llamadas telefónicas reales | Lo más parecido a una llamada | LDC, de pago | No evaluado |
@@ -89,6 +90,47 @@ Descartados como referencia: datasets comerciales cuyas transcripciones salen de
 Dos límites que hay que decir en todo reporte:
 - No se encontró un dataset público en español de juntas presenciales con varios hablantes y un solo micrófono. Eso solo lo cubre el set propio.
 - Un modelo re-entrenado pudo haber visto en su entrenamiento los mismos corpus públicos con los que se le mide. Una mejora en FLEURS o Common Voice puede ser mayor que la que se verá en audio nuestro.
+
+## Reproducir P1 (Ultra contra v3) — el arnés de calidad
+
+Carpeta `scripts/stt_bench/2026-10-05_ultra_vs_v3/`. Corrido en la Mac mini M4; la matriz completa (62 h de audio por modelo int8) tarda ~2 h por modelo con 9 procesos.
+
+```
+cd scripts/stt_bench/2026-10-05_ultra_vs_v3
+# 1. Entornos (Python 3.12 con uv). El de export lleva NeMo y torch; fija transformers o el
+#    resolvedor baja a 4.12 y falla compilando tokenizers.
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "onnxruntime==1.22.*" numpy jiwer soundfile psutil safetensors onnx scipy imageio-ffmpeg
+uv venv --python 3.12 .venv-export && uv pip install --python .venv-export/bin/python "nemo_toolkit[asr]" "transformers>=4.51,<5" onnx "onnxruntime==1.22.*" safetensors
+# 2. Modelos en ../models/: v3_int8_app/ (los 4 archivos del manifest, en el commit pinneado;
+#    verificar SHA-256 contra manifest.rs), v3_hf/ (nvidia/parakeet-tdt-0.6b-v3: .nemo y
+#    model.safetensors), ultra_hf/ (moondream/parakeet-ultra). Datos en ../data/: fleurs/,
+#    ciempiess/, cv17/, musan/ (URLs con commit en la cabecera de prep_data.py y en el reporte).
+# 3. Export: mapeo HF->NeMo derivado por igualdad exacta con v3, export NeMo, int8 QUInt8
+.venv-export/bin/python export_models.py map
+.venv-export/bin/python export_models.py v3 && .venv-export/bin/python export_models.py quant v3
+.venv-export/bin/python export_models.py ultra && .venv-export/bin/python export_models.py quant ultra
+.venv/bin/python verify_export.py && .venv/bin/python verify_encoder_content.py
+# 4. Audio: manifiestos, ruido MUSAN 10/5 dB, AAC 64k por el camino de la app, concatenados
+touch ../data/musan/noise_ready      # cuando ../data/musan/musan/noise esté completo
+.venv/bin/python prep_data.py
+# 5. Arnés primero: v3 int8 en FLEURS sin compuerta debe quedar cerca de 3.45 % (dio 3.56 %)
+.venv/bin/python run_cells.py --model v3_int8 --cells fleurs:clean --nogate --workers 9 --enc-threads 1
+.venv/bin/python analyze.py          # results/cells.csv
+# 6. Matriz completa (reanudable: cada celda deja un .done y cada audio una línea)
+./run_all.sh
+.venv/bin/python analyze.py          # cells.csv, comparisons.csv, criteria.json, per_audio_*.csv
+.venv/bin/python verif_pack.py build # 200 frases fijas con la salida de cada configuración
+```
+
+Para un candidato nuevo: añádelo a `MODEL_DIRS` en `common.py`, al par de comparación en `analyze.py` y a `run_all.sh`; los criterios van en un `CRITERIOS.md` nuevo ANTES de correr.
+
+Para confirmar en Windows x86 que las salidas coinciden: copiar la carpeta, los modelos (`models/v3_int8_app`, `models/export/ultra`) y `data/fleurs/test/`, y correr `python verif_pack.py check --model v3_int8` (y `ultra_int8`).
+
+Trampas encontradas:
+- **El ffmpeg que bundlea la app en macOS no sirve para decodificar** (no trae `pan` ni el muxer `f32le`). El arnés lo usa solo para codificar AAC y decodifica con `imageio-ffmpeg`.
+- Los nombres de inicializadores del ONNX los autogenera torch: compara exports por contenido (`verify_encoder_content.py`), no por nombre.
+- Encoder fp32 ~2.4 GB por proceso: máximo 3 procesos en 16 GB.
+- Los hilos no cambian los tokens (comprobado), así que se puede paralelizar con procesos de 1 hilo.
 
 ## Reproducir las mediciones del 2026-10-05 (hilos y espera activa)
 

@@ -1,0 +1,58 @@
+{
+ "ultra_c1_mejora_10pct": {
+  "dif_rel_pct": -10.15,
+  "ic_lo": -12.46,
+  "ic_hi": -7.69,
+  "cumple": true,
+  "ic_entero_bajo_menos_10": false
+ },
+ "ultra_c1_detalle_por_celda_limpia": {
+  "clean": {
+   "dif_rel_pct_promedio_3_conjuntos": -11.37,
+   "ic_lo": -14.9,
+   "ic_hi": -7.48
+  },
+  "clean_aac": {
+   "dif_rel_pct_promedio_3_conjuntos": -8.93,
+   "ic_lo": -12.03,
+   "ic_hi": -5.74
+  },
+  "limpio_original_y_aac": {
+   "dif_rel_pct": -10.15,
+   "ic_lo": -12.46,
+   "ic_hi": -7.69
+  }
+ },
+ "ultra_c2_no_empeora_con_ruido": {
+  "celdas_con_ruido": 12,
+  "celdas_peores_con_ic_fuera_de_cero": [],
+  "cumple": true
+ },
+ "tdt_c1_no_empeora_wer": {
+  "celdas": 30,
+  "celdas_peores_con_ic_fuera_de_cero": [
+   [
+    "fleurs",
+    "clean"
+   ],
+   [
+    "fleurs",
+    "n10"
+   ],
+   [
+    "fleurs",
+    "n10_aac"
+   ],
+   [
+    "fleurs",
+    "n5"
+   ]
+  ],
+  "cumple": false
+ },
+ "tdt_c2_reduce_repeticiones": {
+  "pct_audios_rep3_actual": 2.809,
+  "pct_audios_rep3_tdt": 1.132,
+  "cumple": true
+ }
+}

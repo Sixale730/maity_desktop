@@ -11,6 +11,7 @@
 | 2026-07-20 | ¿Parakeet int8 va mejor en DirectML o en CPU? | Un video de 3 min en español reproducido por bocinas; diff manual de 9 fragmentos | PC con RTX 3050 4 GB | CPU 2.3× más rápido (RTF 0.39 contra 0.95). Precisión: empate. Decisión: Parakeet en CPU | [AB_PARAKEET_EP_2026-07-20.md](AB_PARAKEET_EP_2026-07-20.md) |
 | 2026-09-10 | ¿El lote aguanta una jornada completa? | 9 segmentos de una jornada real; el contenido fueron podcasts | PC de desarrollo | 9 de 9 segmentos procesados, RTF ≤ 0.18. **No sirve para WER** | [PLAN_MIGRACION_LOTE.md](PLAN_MIGRACION_LOTE.md) |
 | 2026-10-05 | ¿Cuánto CPU, tiempo y RAM cuesta cada configuración de hilos, espera activa y decoder? | Ventana de 5 min del canal del micrófono de una grabación real. **Sin transcripción de referencia** | Ryzen 5 5600H, 6 núcleos / 12 hilos, 15 GB, ONNX Runtime 1.22.1 | Config actual: 408 % de CPU. Encoder 2 hilos + sesiones chicas 1 hilo + spinning apagado: −47 % de CPU, +33 % de tiempo, tokens idénticos. RAM: 67 → 740 → 865 → 76 MB. Decoder TDT (tope 3): 2× menos llamadas, 96–98 % de palabras iguales | [INVESTIGACION_PARAKEET_HANDY_MEETILY.md](INVESTIGACION_PARAKEET_HANDY_MEETILY.md) §7; scripts y CSV en `scripts/stt_bench/2026-10-05_hilos_spinning/` |
+| 2026-10-05/06 | **P1: ¿Cambiamos a Ultra?** Ultra int8 contra v3 int8 (más fp32 de los dos, v3 re-exportado como control y decoder TDT tope 10) | FLEURS es_419 test (908), CIEMPIESS Test (mitad: 1779), Common Voice 17 es México (690, espejo de terceros); limpio y MUSAN 10/5 dB; concatenados 20–30 s y 40–50 s; todo también por AAC 64k | Mac mini M4, 10 núcleos (4P+6E), 16 GB, ONNX Runtime 1.22.1 CPU | Arnés OK (v3 int8 FLEURS sin compuerta 3.56 %; fp32 3.46 %). **Ultra pasa por el mínimo:** −10.15 % relativo en limpio, IC [−12.5, −7.7]; ninguna celda con ruido peor. **Pero en CIEMPIESS no mejora** (+0.5 %, IC cruza 0) y en fp32 la ventaja de Ultra no sale de cero en FLEURS ni CV. **TDT no se recomienda para v3** (peor en FLEURS, aunque baja repeticiones 2.8 → 1.1 %) | [BENCHMARK_STT_ULTRA_2026-10.md](BENCHMARK_STT_ULTRA_2026-10.md); scripts y CSV en `scripts/stt_bench/2026-10-05_ultra_vs_v3/` |
 
 ## Arneses que existen pero nunca se corrieron
 
@@ -22,7 +23,7 @@
 
 | Qué | Lo que se recuerda | Estado |
 |---|---|---|
-| Ultra contra v3 int8 con un dataset público en español (se cree que FLEURS) | Ultra salió mejor. No hay cifras, scripts ni fecha | **Hay que repetirlo: es P1.** El recuerdo coincide con lo que publica Moondream (abajo), pero no sustituye a la medición |
+| Ultra contra v3 int8 con un dataset público en español (se cree que FLEURS) | Ultra salió mejor. No hay cifras, scripts ni fecha | Repetido como P1 el 2026-10-05/06 (arriba). En FLEURS int8 se confirma (−20.6 %); en CIEMPIESS no |
 
 ## Lo que se sabe de Parakeet Ultra
 
@@ -35,20 +36,30 @@ Verificado el 2026-10-05 en la ficha del modelo ([moondream/parakeet-ultra](http
 - El "límite de 30 s" del plan original no es una VAD dentro del modelo: es el runtime de Moondream (Photon), que corta las grabaciones en pausas en segmentos de 30 s como máximo. Nuestro troceo ya entrega chunks de 10–30 s.
 - La ficha distribuye safetensors. No menciona ONNX ni int8.
 
-Sin verificar: que exista un export ONNX int8 con la misma interfaz de tres archivos que usa la app (si la arquitectura es la misma, el cambio sería solo de pesos, pero hay que comprobarlo); cuánto WER se pierde al cuantizar; RAM y tiempo de carga; con qué datos se re-entrenó.
+Verificado en P1 (2026-10-05/06): `config.json` y `tokenizer.json` idénticos byte a byte a los de v3; el safetensors trae las mismas 723 claves que v3 más 6 de `vad_head` (la VAD de Photon), con 356 tensores en FP16. Se exportó al formato de tres archivos de la app (int8, misma receta que producción) mapeando los pesos HF → NeMo por igualdad exacta con v3 — es solo un cambio de pesos, `nemo128.onnx` y `vocab.txt` se reusan. Pérdida por int8: ver el reporte de P1.
+
+Sin verificar: RAM y tiempo de carga (P3); con qué datos se re-entrenó (la ficha dice que usó la mitad de MUSAN que no evalúa).
 
 ## Pendientes
 
 | # | Experimento | Necesita | Decide |
 |---|---|---|---|
-| P1 | **¿Cambiamos el modelo a Ultra?** WER de Ultra int8 contra v3 int8 con FLEURS `es_419`, CIEMPIESS Test y Common Voice (México), limpio y con ruido. De paso: decoder TDT contra el actual | Mac mini. Proceso en la skill `/stt-bench` § Protocolo: comparar un modelo candidato | Si Ultra pasa a la siguiente etapa (P2 y P3). No decide solo |
 | P2 | WER con set propio: 2–3 h de llamadas reales LATAM corregidas a mano, en grupos (limpia, con ruido o crosstalk, junta presencial, nombres propios) | Grabaciones autorizadas y una persona que corrija escuchando (10–15 h para 2–3 h de audio; se puede arrancar con 30–45 min) | Decoder TDT y cambio de modelo |
 | P3 | RAM pico y tiempo de carga de Ultra contra v3 | PC con Windows x86 | La segunda mitad del criterio de corte de Ultra |
 | P4 | Hilos y espera activa en hardware del piloto, con un segmento de 1 hora completa | Portátil de 4 núcleos / 8 hilos y 8 GB | Si la fórmula de hilos del hotfix aguanta el throttling térmico |
 | P5 | Respuesta de la PC bajo carga: tiempo de abrir Chrome u Outlook con un job corriendo, a prioridad normal y baja | PC del piloto | Si la prioridad baja resuelve "se traba" |
 | P6 | Memoria en 8 GB: ciclo cargar–transcribir–descargar con Chrome y Outlook abiertos, contando páginas leídas de disco | PC de 8 GB | Si el atasco es de memoria; calibra `BATCH_HEADROOM_MB` (medición F0c del plan de lote) |
 | P7 | Diarización: usuario / otros con embeddings; después Nemotron-3 contra pipeline tipo pyannote | Juntas presenciales propias con los hablantes marcados | Qué opción de diarización se integra |
-| P8 | WER de la app sobre AAC 64k | Lo cubren P1 y P2 con el audio recodificado | Si hay que subir el bitrate |
+| P8 | WER de la app sobre AAC 64k | P1 lo midió en datos públicos (con v3 int8, AAC suma de 0 a 0.8 puntos de WER en limpio y hasta 2.7 con ruido (CV México 10 dB); Ultra se degrada parecido); falta P2 con audio propio | Si hay que subir el bitrate |
+| P9 | Cuantización de v3: int8 le cuesta +49 % relativo en Common Voice México y +19 % en FLEURS (P1). Probar pesos por canal, `QInt8`, excluir capas sensibles | Mac mini para WER; Windows para RAM y tiempo | Si hay un int8 mejor sin crecer en RAM |
+| P10 | La compuerta de energía le cuesta a v3 int8 un 20 % relativo en FLEURS (3.56 → 4.26 %, P1). Revisar si corta inicios o finales de palabra | Audio propio y la réplica de `common.py` | Si se ajustan prepad/hangover |
+
+## Lo que sigue (orden propuesto, 2026-10-08)
+
+1. **Fuera de STT, pero lo más urgente: el ffmpeg de macOS no puede decodificar para el lote.** Encontrado en P1: `frontend/scripts/build-ffmpeg-macos.sh` no habilita el filtro `pan` ni el muxer `f32le`, que `batch/decoder.rs` necesita. Primero confirmarlo en la app (el comando dev `batch_transcribe_folder` sobre una grabación existente, en una Mac con sesión). Si se confirma, añadir `pan` a `--enable-filter`, y `pcm_f32le` a `--enable-muxer` y `--enable-encoder`, recompilar y actualizar `docs/THIRD-PARTY-NOTICES.md`.
+2. **P3 en Windows x86:** RAM pico y tiempo de carga de Ultra int8 contra v3 int8. Es la otra mitad del criterio de corte. De paso, correr `verif_pack.py check` para confirmar que las salidas coinciden con las de la Mac.
+3. **P2, set propio:** arrancar con 30–45 min de grabaciones autorizadas, corregidas a mano por alguien que no use el borrador de Ultra. Medir v3 int8 y Ultra int8, cada uno con decoder actual y TDT. Esto decide el cambio de modelo y el del decoder. Falta un cargador del set en `prep_data.py`; el resto del arnés sirve igual.
+4. **P9 (cuantización)** y **P10 (compuerta)**: independientes de Ultra. Se pueden correr en la Mac mini con el arnés de P1 mientras se arma P2.
 
 ## Decisiones registradas
 
@@ -59,6 +70,8 @@ Sin verificar: que exista un export ONNX int8 con la misma interfaz de tres arch
 | 2026-10-05 | Nemotron-3-Diarization no se toca por ahora | Sin medición de CPU en x86; exige una versión más nueva de `ort`. Nota: ya existe un export ONNX de un tercero, contra lo que decía el plan original |
 | 2026-10-05 | Criterio de corte para Ultra: al menos 10 % de mejora relativa en WER en español sobre v3 int8, sin crecer en RAM ni en tiempo de arranque | Plan original (abajo) |
 | 2026-10-05 | Si se porta el decoder TDT, con tope de 10 tokens por frame, no 3 | NeMo y onnx-asr usan 10; sherpa-onnx 5. Detalle en la investigación, §8.3 |
+| 2026-10-06 | **Ultra pasa a la siguiente etapa (P2 y P3)** por el criterio fijado, con margen mínimo (−10.15 %) y sin mejora en CIEMPIESS. No se cambia el modelo de producción todavía | P1, [BENCHMARK_STT_ULTRA_2026-10.md](BENCHMARK_STT_ULTRA_2026-10.md) |
+| 2026-10-06 | **El decoder TDT no se porta para v3**: empeora FLEURS (+2.6 a +5.8 %) aunque reduce repeticiones. Con Ultra sí mejora; reevaluar si Ultra pasa P2 | P1 |
 
 ## Plan original de Ultra y Redux
 
