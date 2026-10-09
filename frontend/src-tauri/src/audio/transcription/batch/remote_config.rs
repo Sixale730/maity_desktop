@@ -117,7 +117,11 @@ impl Default for EffectiveTuning {
             encoder_threads: None,
             small_threads: 1,
             allow_spinning: false,
-            vad: VadKind::Silero,
+            // CM-1 (2026-10-08, scripts/stt_bench/2026-10-08_silero_lote): Silero
+            // falló — sin ahorro en jornadas reales, 32× más audio en una jornada
+            // casi en silencio y WER peor en llamada y silencios largos. Queda
+            // como opción remota (`"vad":"silero"`) hasta que se mida un arreglo.
+            vad: VadKind::Energy,
             low_ram_gb: 12,
             short_segment_secs: 30.0,
         }
@@ -250,7 +254,7 @@ static CURRENT: RwLock<EffectiveTuning> = RwLock::new(EffectiveTuning {
     encoder_threads: None,
     small_threads: 1,
     allow_spinning: false,
-    vad: VadKind::Silero,
+    vad: VadKind::Energy,
     low_ram_gb: 12,
     short_segment_secs: 30.0,
 });
@@ -582,7 +586,7 @@ mod tests {
         assert_eq!(d.encoder_threads, None);
         assert_eq!(d.small_threads, 1);
         assert!(!d.allow_spinning);
-        assert_eq!(d.vad, VadKind::Silero);
+        assert_eq!(d.vad, VadKind::Energy);
         assert_eq!(d.low_ram_gb, 12);
         assert_eq!(d.short_segment_secs, 30.0);
         assert_eq!(resolve(None, "low"), d);

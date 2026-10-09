@@ -1,8 +1,8 @@
 // audio/transcription/batch/transcriber.rs
 //
 // Orquestador del lote: decodifica los dos canales del audio.mp4, filtra voz
-// con el detector elegido (`VoiceGate`: Silero por defecto, compuerta de
-// energía como alternativa y respaldo), trocea en chunks de 10-30 s y transcribe con
+// con el detector elegido (`VoiceGate`: compuerta de energía por defecto desde
+// CM-1 del 2026-10-08; Silero como opción remota), trocea en chunks de 10-30 s y transcribe con
 // Parakeet, reconstruyendo timestamps y escribiendo el mismo transcripts.json
 // del streaming (vía writer.rs).
 //
@@ -302,6 +302,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
                     &mut discarded,
                     &mut min_avail,
                     opts.branch,
+                    None,
                 )
                 .await?;
             }
@@ -317,6 +318,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
                 &mut discarded,
                 &mut min_avail,
                 opts.branch,
+                None,
             )
             .await?;
         }
@@ -398,16 +400,26 @@ async fn process_region(
     discarded: &mut usize,
     min_avail: &mut Option<u64>,
     branch: GateBranch,
-) -> Result<(), BatchError> {
+    chunk_floor: Option<f32>,
+) -> Result<f64, BatchError> {
     *voiced_secs += region.duration_secs();
+    // Segundos que de verdad llegaron a Parakeet (el piso puede saltar chunks).
+    let mut sent_secs = 0f64;
     for chunk in chunk_region(region) {
         if should_abort(branch, presence::input_idle()) {
             info!("[batch] la persona volvió: se aborta el job de ausencia entre chunks");
             return Err(BatchError::Aborted("user_returned"));
         }
+        // Piso de energía por chunk (el `NOISE_ENERGY_THRESHOLD` del vivo,
+        // worker.rs): un chunk casi sin señal no se manda a Parakeet. `None` en
+        // producción hoy; lo mide P11 (scripts/stt_bench/2026-10-09_silero_variantes).
+        if chunk_floor.is_some_and(|floor| chunk_energy(&chunk.samples) < floor) {
+            continue;
+        }
         *min_avail = fold_min_avail(*min_avail, crate::logging::mem_sampler::last_sys_avail_mb());
         let start_secs = chunk.start_secs();
         let duration_secs = chunk.duration_secs();
+        sent_secs += duration_secs;
         let raw = transcribe_chunk(engine, chunk).await?;
         let raw = raw.trim();
         if raw.is_empty() {
@@ -429,7 +441,16 @@ async fn process_region(
             source_type: channel.source_type(),
         });
     }
-    Ok(())
+    Ok(sent_secs)
+}
+
+/// Pura. Energía media (media de cuadrados) de un chunk, la misma medida que el
+/// piso del vivo (`worker.rs`, `NOISE_ENERGY_THRESHOLD = 2.5e-4`).
+pub(crate) fn chunk_energy(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.iter().map(|&x| x * x).sum::<f32>() / samples.len() as f32
 }
 
 /// Inferencia de UN chunk en el blocking pool (#16). `Handle::block_on` es
@@ -541,6 +562,240 @@ mod tests {
         assert_eq!(fold_min_avail(Some(900), None), Some(900));
         assert_eq!(fold_min_avail(Some(900), Some(600)), Some(600));
         assert_eq!(fold_min_avail(Some(600), Some(900)), Some(600));
+    }
+
+    /// Span absoluto `(inicio, fin)` en muestras de una región.
+    fn region_span(r: &VoicedRegion) -> (u64, u64) {
+        (r.start_sample_abs, r.start_sample_abs + r.samples.len() as u64)
+    }
+
+    fn region_json(r: &VoicedRegion, channel: BatchChannel) -> serde_json::Value {
+        serde_json::json!({
+            "channel": channel.source_type(),
+            "start": r.start_sample_abs as f64 / SAMPLE_RATE as f64,
+            "dur": r.duration_secs(),
+        })
+    }
+
+    /// Recorta cada región de Silero a los tramos donde la compuerta de energía
+    /// también marcó voz (variante `intersect` de P11). Los cortes se alinean a
+    /// bloques de 100 ms (invariante del chunker) y se descartan pedazos de menos
+    /// de 300 ms, el mismo mínimo de voz que usa el gate de Silero.
+    fn intersect_regions(silero: Vec<VoicedRegion>, energy: &[(u64, u64)]) -> Vec<VoicedRegion> {
+        use super::super::energy_gate::BLOCK_SAMPLES;
+        let block = BLOCK_SAMPLES as u64;
+        let mut out = Vec::new();
+        for r in silero {
+            let (s0, s1) = region_span(&r);
+            for &(a, b) in energy {
+                let (lo, hi) = (a.max(s0), b.min(s1));
+                if hi <= lo {
+                    continue;
+                }
+                let from = (lo - s0) / block;
+                let to = (hi - s0).div_ceil(block).min(r.block_rms.len() as u64);
+                if to < from + 3 {
+                    continue;
+                }
+                let (fs, ts) = ((from * block) as usize, (to * block) as usize);
+                out.push(VoicedRegion {
+                    start_sample_abs: s0 + from * block,
+                    samples: r.samples[fs..ts].to_vec(),
+                    block_rms: r.block_rms[from as usize..to as usize].to_vec(),
+                });
+            }
+        }
+        out.sort_by_key(|r| r.start_sample_abs);
+        out
+    }
+
+    #[test]
+    fn intersect_regions_recorta_a_bloques_y_descarta_pedazos_cortos() {
+        let b = 1600u64;
+        let region = |start_block: u64, blocks: usize| VoicedRegion {
+            start_sample_abs: start_block * b,
+            samples: (0..blocks * 1600).map(|i| i as f32).collect(),
+            block_rms: vec![0.1; blocks],
+        };
+        // Silero: bloques 10..30. Energía: 15.5..20 (corta a 15..20) y 28..28.2 (< 3 bloques).
+        let got = intersect_regions(vec![region(10, 20)], &[(15 * b + 800, 20 * b), (28 * b, 28 * b + 300)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].start_sample_abs, 15 * b);
+        assert_eq!(got[0].block_rms.len(), 5);
+        assert_eq!(got[0].samples.len(), 5 * 1600);
+        assert_eq!(got[0].samples[0], (5 * 1600) as f32, "las muestras salen del offset correcto");
+        // Sin solape no queda nada.
+        assert!(intersect_regions(vec![region(10, 20)], &[(0, 5 * b)]).is_empty());
+    }
+
+    #[test]
+    fn chunk_energy_es_media_de_cuadrados() {
+        assert_eq!(chunk_energy(&[]), 0.0);
+        assert!((chunk_energy(&[0.5, -0.5]) - 0.25).abs() < 1e-6);
+        assert!(chunk_energy(&[0.01; 100]) < 2.5e-4, "−40 dBFS queda bajo el piso del vivo");
+    }
+
+    /// Banco de STT (CM-1, `/stt-bench`; no corre en CI). Recorre las sesiones
+    /// de `MAITY_BENCH_SET` (carpetas con `audio.mp4`, p. ej. el Set Maity v1 o
+    /// grabaciones reales) y corre cada una con `vad=energy` y `vad=silero` por
+    /// la MISMA ruta que `transcribe_folder`: `ChannelDecoder` → `make_gate` →
+    /// `process_region` (troceo, normalización, Parakeet, anti-alucinación y
+    /// post-proceso). Lo único distinto es que el motor se carga directo desde
+    /// `MAITY_BENCH_MODELS` (sin AppHandle ni gates de sesión) y que además de
+    /// los segmentos guarda las regiones que el detector mandó a Parakeet.
+    /// Escribe `result_<vad>.json` junto a cada `audio.mp4`; si ya existe, lo
+    /// salta (se puede reanudar). Opcional: `MAITY_BENCH_ONLY` = prefijo de la
+    /// carpeta; `MAITY_BENCH_FFMPEG` = ruta a ffmpeg.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn bench_vad_sobre_sesiones() {
+        let Ok(set_dir) = std::env::var("MAITY_BENCH_SET") else {
+            return;
+        };
+        let models = std::env::var("MAITY_BENCH_MODELS").expect("MAITY_BENCH_MODELS");
+        let only = std::env::var("MAITY_BENCH_ONLY").ok();
+        let ffmpeg = std::env::var("MAITY_BENCH_FFMPEG")
+            .map(std::path::PathBuf::from)
+            .ok()
+            .or_else(crate::audio::ffmpeg::find_ffmpeg_path)
+            .expect("ffmpeg (MAITY_BENCH_FFMPEG)");
+
+        let engine = crate::parakeet_engine::ParakeetEngine::new_with_models_dir(Some(models.into()))
+            .expect("engine");
+        engine.discover_models().await.expect("discover");
+        engine
+            .load_model("parakeet-tdt-0.6b-v3-int8")
+            .await
+            .expect("load parakeet");
+        let engine = Arc::new(engine);
+
+        let mut dirs: Vec<_> = std::fs::read_dir(&set_dir)
+            .expect("set dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.join("audio.mp4").exists())
+            .filter(|p| {
+                only.as_deref().map_or(true, |o| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(o))
+                })
+            })
+            .collect();
+        dirs.sort();
+
+        // Variantes (P11): energy | silero | silero_floor | intersect.
+        let variants: Vec<String> = std::env::var("MAITY_BENCH_VARIANTS")
+            .unwrap_or_else(|_| "energy,silero".into())
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        for dir in dirs {
+            for tag in variants.iter().map(String::as_str) {
+                let (vad, floor, intersect) = match tag {
+                    "energy" => (VadKind::Energy, None, false),
+                    "silero" => (VadKind::Silero, None, false),
+                    "silero_floor" => (VadKind::Silero, Some(2.5e-4f32), false),
+                    "silero_floor_low" => (VadKind::Silero, Some(3.2e-6f32), false),
+                    "intersect" => (VadKind::Silero, None, true),
+                    other => panic!("variante desconocida: {other}"),
+                };
+                let out = dir.join(format!("result_{tag}.json"));
+                if out.exists() {
+                    continue;
+                }
+                let audio = dir.join("audio.mp4");
+                let started = Instant::now();
+                let cpu0 = crate::utils::process_cpu_time_ms();
+                let mut drafts: Vec<BatchSegmentDraft> = Vec::new();
+                let mut regions: Vec<serde_json::Value> = Vec::new();
+                let (mut voiced, mut discarded, mut min_avail) = (0f64, 0usize, None);
+                let mut sent = 0f64;
+                let mut kind: &'static str = match tag {
+                    "energy" => "energy",
+                    _ => "silero",
+                };
+                for channel in [BatchChannel::Left, BatchChannel::Right] {
+                    let mut dec = ChannelDecoder::spawn(ffmpeg.clone(), &audio, channel)
+                        .await
+                        .expect("decoder");
+                    let (mut gate, k) = make_gate(vad);
+                    kind = job_vad_kind(Some(kind), k);
+                    // `intersect`: además corre la compuerta de energía sobre las mismas
+                    // ventanas y, al cerrar el canal, recorta las regiones de Silero a los
+                    // tramos que la compuerta también marcó. Retiene el audio con voz del
+                    // canal: sirve para medir, no es la implementación de producción.
+                    let mut energy_gate = intersect.then(EnergyGate::new);
+                    let mut energy_spans: Vec<(u64, u64)> = Vec::new();
+                    let mut held: Vec<VoicedRegion> = Vec::new();
+                    let mut ready: Vec<VoicedRegion> = Vec::new();
+                    while let Some(w) = dec.next_window().await.expect("window") {
+                        gate.push(&w);
+                        ready.extend(gate.take_closed());
+                        if let Some(eg) = energy_gate.as_mut() {
+                            eg.push(&w);
+                            energy_spans.extend(eg.take_closed().iter().map(region_span));
+                            held.append(&mut ready);
+                            continue;
+                        }
+                        for r in ready.drain(..) {
+                            regions.push(region_json(&r, channel));
+                            sent += process_region(&engine, r, channel, Some("es"), &mut drafts,
+                                &mut voiced, &mut discarded, &mut min_avail, GateBranch::Normal, floor)
+                                .await
+                                .expect("region");
+                        }
+                    }
+                    ready.extend(gate.finish());
+                    if let Some(eg) = energy_gate.as_mut() {
+                        energy_spans.extend(eg.finish().iter().map(region_span));
+                        held.append(&mut ready);
+                        ready = intersect_regions(held, &energy_spans);
+                    }
+                    for r in ready {
+                        regions.push(region_json(&r, channel));
+                        sent += process_region(&engine, r, channel, Some("es"), &mut drafts,
+                            &mut voiced, &mut discarded, &mut min_avail, GateBranch::Normal, floor)
+                            .await
+                            .expect("region");
+                    }
+                    dec.finish().await.expect("decoder finish");
+                }
+                let cpu_ms = match (cpu0, crate::utils::process_cpu_time_ms()) {
+                    (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+                    _ => None,
+                };
+                let segments: Vec<_> = drafts
+                    .iter()
+                    .map(|d| serde_json::json!({
+                        "channel": d.source_type,
+                        "start": d.start_secs,
+                        "dur": d.duration_secs,
+                        "text": d.text,
+                    }))
+                    .collect();
+                let doc = serde_json::json!({
+                    "variant": tag,
+                    "vad": kind,
+                    "voiced_secs": voiced,
+                    "sent_secs": sent,
+                    "wall_ms": started.elapsed().as_millis() as u64,
+                    "proc_cpu_ms": cpu_ms,
+                    "discarded_hallucinations": discarded,
+                    "regions": regions,
+                    "segments": segments,
+                });
+                std::fs::write(&out, serde_json::to_string_pretty(&doc).unwrap()).expect("write");
+                println!(
+                    "{} {}: {:.1}s con voz, {} regiones, {} segmentos, {} ms",
+                    dir.display(),
+                    kind,
+                    voiced,
+                    doc["regions"].as_array().map_or(0, |a| a.len()),
+                    drafts.len(),
+                    doc["wall_ms"]
+                );
+            }
+        }
     }
 
     #[test]
