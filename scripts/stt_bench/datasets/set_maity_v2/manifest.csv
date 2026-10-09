@@ -1,0 +1,28 @@
+session,category,duration_s,speech_L_s,speech_R_s,utts,words_ref,pcm_sha256,description
+A1_llamada,A,480.0,203.68,228.82,49,1218,5bce0839cf00136539acc745d447b72914701a013262bbd704e4e86b318553b0,Llamada: voz en los dos canales; el remoto en banda telefónica
+B1_junta_presencial,B,480.0,436.89,0,50,1180,d1cc659fbe6c65f1bbc2a7169f087ac96e4cde2ae43a9ea5beda567954a58300,"Junta presencial: 4 hablantes a 0/-5/-10/-14 dB, sala, 25 % de turnos encimados"
+C1_silencios_largos,C,480.0,109.07,0,12,294,ff05d7cba513cde95d0428d0fbf72af8793a266aa77bad7c3329374752c312fc,Frases sueltas cada 25-75 s con oficina a -15 dB
+D1_voz_baja,D,360.0,271.48,0,46,747,4bf86241b254ea2a9abd20b4d7b4ffdc19ea71152c584ea69864526bae2beeac,Voz a -18 dB con SNR ~5 dB
+E1_ruido,E,360.0,329.18,0,33,1037,30507ee7ef9eb89c627e2ea61512e12d554bc2094de47a0bfd950cc8ee51d4d2,2 hablantes con DEMAND PCAFETER a SNR 5 dB
+F1_musica_fondo,F,480.0,212.84,0,32,622,e6d38f17eeec5c7af2b394a17decaa454e795c6de0e9ab1013ab753286c10525,Música (con y sin voz cantada) en el sistema; cantar no cuenta como voz
+G1_cuarto_callado,G,600.0,69.16,0,7,202,eba8faf6ff8ba9e0299f854294743f6c6901c8807828b5551fb7f881018f5e2c,"Cuarto callado: ruido rosa a -58 dBFS, voz cada 60-150 s"
+H1_microfono_casero,H,360.0,256.26,0,47,461,01658dd95851b14d2cdd68e0a8c45f4d3a0dc2815623c227426b342fd8bb002f,Common Voice México: voces y micrófonos caseros variados
+A2_llamada,A,480.0,203.02,235.73,42,1345,32c475712fc069acaf0118914851183293fade01fb0100afd1066562b2d6a505,Llamada: voz en los dos canales; el remoto en banda telefónica
+B2_junta_presencial,B,480.0,440.22,0,58,1331,42c3f5e2ba3141a79e92b743f8d929c2bcbfe77b75dfae972492ea903b6c2dc5,"Junta presencial: 4 hablantes a 0/-5/-10/-14 dB, sala, 25 % de turnos encimados"
+C2_silencios_largos,C,480.0,112.69,0,12,323,f21928642d88410c093a39237a2a981dc527c6f69f63e94df86ed44213399458,Frases sueltas cada 25-75 s con oficina a -15 dB
+D2_voz_baja,D,360.0,309.35,0,37,992,5172a7e50d8c475a41f184c9aae245fb6bb56642e8ce4af96edd4316c22b2138,Voz a -18 dB con SNR ~5 dB
+E2_ruido,E,360.0,324.19,0,38,977,cb7f8d6c295ac9ed4782a22f510e5542ecd7173f2f8ced2dc92a08f927676455,2 hablantes con MUSAN a SNR 10 dB
+F2_musica_fondo,F,480.0,257.91,0,26,776,b558245e342b481861cb1ea78433afec60245e7ce003110a60caf2d546b003c7,Música (con y sin voz cantada) en el sistema; cantar no cuenta como voz
+G2_cuarto_callado,G,600.0,52.63,0,8,122,848fd96731f5d82c5ac618064f50f4e27d685712c723be0c62ae3dda4baf315f,"Cuarto callado: oficina DEMAND a -60 dBFS, voz cada 60-150 s"
+H2_microfono_casero,H,360.0,263.88,0,48,479,eb41b933421ac9a176e6b9f77e1265efcd22873be7fa2ba9eaa987a50f99d590,Common Voice México: voces y micrófonos caseros variados
+A3_llamada,A,480.0,221.43,214.7,42,1350,aba4c996568f3620d7e171680f8f8f47056dcb4b0441161c1f854d154b1ea3ed,Llamada: voz en los dos canales; el remoto en banda telefónica
+B3_junta_presencial,B,480.0,438.44,0,51,1260,364c6405076ba9bf0b64f51592d1f6d17790b1a3fb0aea447ad2afb472590c4e,"Junta presencial: 4 hablantes a 0/-5/-10/-14 dB, sala, 25 % de turnos encimados"
+C3_silencios_largos,C,480.0,138.84,0,14,441,4cbb69b298b24d386f5d1042391674c88fcedd6417e6c1afa344e3e66656d783,Frases sueltas cada 25-75 s con oficina a -15 dB
+D3_voz_baja,D,360.0,275.32,0,47,881,44b46c815e062856e69ce9612a6fa74a69a7276628df6c8c78e53db2c5bf0ae7,Voz a -18 dB con SNR ~5 dB
+E3_ruido,E,360.0,321.95,0,41,970,2f829d7d7d40a5a573bda1e0205db289feb919bbbacb3b2b1145097372b63a0d,2 hablantes con MUSAN a SNR 5 dB
+F3_musica_fondo,F,480.0,241.25,0,26,816,30db42a5b7237933c3fdcbfc3b4e28479a0c096fdc8822dd285d3402cb128dec,Música (con y sin voz cantada) en el sistema; cantar no cuenta como voz
+G3_cuarto_callado,G,600.0,83.68,0,9,262,04a0db1815ee0c80f85aa6b49500d3cc066ffd93091b18b830bcec8a8cd36efa,"Cuarto callado: ruido rosa y zumbido de 60 Hz a -62 dBFS, voz cada 60-150 s"
+H3_microfono_casero,H,360.0,258.59,0,46,454,16add7c24b3a2b7d5b04c871a136b999be3a9030c2c6ce211a627b8747451faa,Common Voice México: voces y micrófonos caseros variados
+I1_lectura_fleurs,I,540.0,485.21,0,44,1145,73d31343018d10bc7acf63f9606d9ced98d36f17a7d2a98428a2306b89833173,"FLEURS es_419 leído, limpio (control del arnés)"
+J1_jornada_larga,J,2700.0,991.16,224.4,149,3395,48b7aeff390d9aa512a59c05883396d2a1b51c80ba8c8231ce1a95f77ecbc684,"45 min: callado 10, llamada 8, callado 7, junta 8, música 6, callado 6"
+G4_microfono_mudo,G,600.0,77.55,0,11,207,b12c44acff6169e3c628cc196f89fd1ae1fa8b4e93c3d9ce161fdf86b8886123,"Micrófono casi mudo: ruido rosa a -120 dBFS, voz cada 60-150 s"

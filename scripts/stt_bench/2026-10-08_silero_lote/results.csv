@@ -1,0 +1,11 @@
+kind,session,vad_silero_real,voiced_energy_s,voiced_silero_s,ratio_voiced,wall_energy_s,wall_silero_s,cpu_energy_s,cpu_silero_s,words_energy,words_silero,retained,duration_s,speech_truth_s,recall_energy,nonspeech_sent_energy_s,wer_energy,del_energy,ins_energy,sub_energy,recall_silero,nonspeech_sent_silero_s,wer_silero,del_silero,ins_silero,sub_silero,words_ref,fails
+set,S01_llamada,silero,452.2,461.9,1.021,66.6,59.9,94.4,90.4,1229,1210,0.9675,480.0,430.5,0.9996,21.8,0.0992,59,8,60,0.9925,34.6,0.1203,78,8,68,1280,C3 retenidas 0.968 < 0.97; C2 WER +2.11 pp
+set,S02_junta_presencial,silero,463.9,472.4,1.018,52.3,63.1,82.7,94.0,910,879,0.9,480.0,435.5,0.9949,30.6,0.355,315,11,105,0.993,40.0,0.3567,344,9,80,1214,C3 retenidas 0.900 < 0.97
+set,S03_silencios_largos,silero,113.9,113.0,0.992,20.8,32.6,26.5,36.1,275,255,0.9236,480.0,101.6,1.0,12.3,0.1495,29,3,13,0.9912,12.3,0.206,48,2,12,301,C3 retenidas 0.924 < 0.97; C2 WER +5.65 pp; C4 ratio 0.99 > 0.5
+set,S04_voz_baja,silero,279.1,311.3,1.115,31.2,39.7,48.5,59.4,751,765,0.968,360.0,275.5,0.9644,13.4,0.1504,53,13,53,0.9961,36.9,0.1327,40,14,51,791,C3 retenidas 0.968 < 0.97
+set,S05_oficina_ruidosa,silero,365.8,474.3,1.297,45.7,122.4,71.1,116.3,1018,1195,0.9273,480.0,425.8,0.8263,14.0,0.3698,382,10,122,0.9917,52.0,0.2302,207,12,101,1390,C3 retenidas 0.927 < 0.97
+set,S06_musica_fondo,silero,745.9,381.2,0.511,168.0,53.8,146.5,78.2,878,839,0.9089,480.0,282.5,0.9995,463.5,0.2169,69,62,61,0.9952,100.0,0.1672,66,20,62,885,C3 retenidas 0.909 < 0.97; C4 ratio 0.51 > 0.5
+set,S07_lectura_fleurs,silero,442.5,456.5,1.032,48.7,57.4,76.2,86.2,1160,1161,0.9845,540.0,473.7,0.9112,10.9,0.0413,5,3,40,0.9158,22.7,0.0413,5,4,39,1162,C1 recall 0.916 < 0.97
+real,R1_sistema_llamada,silero,354.6,324.6,0.915,49.0,58.2,72.5,79.2,770,770,0.9494,,,,,,,,,,,,,,,,C3 retenidas 0.949 < 0.97; C4 ratio 0.92 > 0.5
+real,R2_reunion_presencial,silero,746.9,758.4,1.015,82.7,95.5,131.6,144.7,1388,1381,0.8689,,,,,,,,,,,,,,,,C3 retenidas 0.869 < 0.97; C4 ratio 1.01 > 0.5
+real,R3_silencios_largos,silero,55.2,1772.8,32.116,17.5,259.9,21.9,372.0,15,4,0.2667,,,,,,,,,,,,,,,,C3 retenidas 0.267 < 0.97; C4 ratio 32.12 > 0.5

@@ -1,0 +1,8 @@
+session,duration_s,speech_L_s,speech_R_s,utts_L,utts_R,words_ref,pcm_sha256,description
+S01_llamada,480.0,164.71,265.81,25,25,1280,117751069465884eeabda74676220520a03c4c43fe34abda0e935b4f792df3d2,Llamada: voz en los dos canales; el remoto en banda telefónica
+S02_junta_presencial,480.0,435.48,0,45,0,1214,14806772f1ef1218d592083ca1a4cca768645ba811b4f41b9b8b7d9e8b99d7f3,"Junta presencial: 4 hablantes en el micrófono a 0/-5/-10/-14 dB, reverberación y ruido de sala de juntas"
+S03_silencios_largos,480.0,101.58,0,14,0,301,065807e51d1ac8a7885b76c3948bdc72ba1ee23e1ca52f4e5e9599230cb7bc35,Jornada con silencios largos: frases sueltas separadas por 25-75 s de ruido de oficina
+S04_voz_baja,360.0,275.51,0,40,0,791,02cebb3c5f513e1aa82abfeb6e20a045778cec42288b425bb3b9e1372aa7c3fb,"Voz baja o lejos del micrófono: -18 dB, SNR ~5 dB contra ruido de oficina"
+S05_oficina_ruidosa,480.0,425.78,0,48,0,1390,72c054b18d795a4300579071866dc53a9416a5c70d0df641fab74ab2143fc9db,Oficina ruidosa: 2 hablantes con ruido de cafetería (charla de fondo) a SNR 5 dB
+S06_musica_fondo,480.0,282.55,0,30,0,885,d64ea3cc5395beff1dcbada4651351e175282fa2c0cc317101aea8b1366e6cb3,Música de fondo en el sistema (pistas con y sin voz cantada) y su eco en el micrófono; la voz cantada NO cuenta como voz
+S07_lectura_fleurs,540.0,473.71,0,42,0,1140,d501bb73487f1dde519c1b73d0893462eb5f4788bf4c55993e61067aab23e1ff,"Frases leídas de FLEURS es_419, limpias"

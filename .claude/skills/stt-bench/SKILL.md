@@ -32,6 +32,8 @@ Existe porque en octubre de 2026 se buscó un experimento ya corrido (Ultra cont
 | Registro de experimentos, pendientes y decisiones | `docs/BENCHMARKS_STT.md` |
 | Scripts y resultados por experimento | `scripts/stt_bench/<fecha>_<tema>/` |
 | **Arnés de calidad (WER)**: réplica del camino de LOTE (compuerta, troceo, pico, mel, encoder, decoders actual/TDT, `clean_transcription`), preparación de datos, export de modelos y análisis con bootstrap | `scripts/stt_bench/2026-10-05_ultra_vs_v3/` (ver § Reproducir P1) |
+| **Set Maity v1**: dataset fijo con verdad (qué se dijo y dónde hay voz), 7 sesiones estéreo como las graba la app | `scripts/stt_bench/datasets/set_maity_v1/` (README, `build.py`, `manifest.csv`) |
+| Arnés en Rust con la MISMA ruta del lote de la app (decoder → detector → `process_region`), corre `energy` y `silero` por sesión; para cambios del detector de voz | test `#[ignore] bench_vad_sobre_sesiones` en `frontend/src-tauri/src/audio/transcription/batch/transcriber.rs` |
 | Réplica mínima para hilos/CPU (sin compuerta, decoder TDT con tope 3) | `scripts/stt_bench/2026-10-05_hilos_spinning/pk.py` |
 | Investigación de fondo, mediciones del 2026-10-05 y revisión de expertos | `docs/INVESTIGACION_PARAKEET_HANDY_MEETILY.md` |
 | A/B de julio (DirectML contra CPU) | `docs/AB_PARAKEET_EP_2026-07-20.md` |
@@ -69,6 +71,8 @@ Es el caso de "¿cambiamos a Ultra?". El de producción es Parakeet TDT 0.6b v3 
 **8. Veredicto por criterio**, con lo no verificado en una lista aparte.
 
 ## Datos para medir calidad en español
+
+**Por defecto se mide con el Set Maity v1** (`scripts/stt_bench/datasets/set_maity_v1/README.md`): CIEMPIESS Test + FLEURS es_419 armados en sesiones de llamada, junta, silencios largos, voz baja, ruido y música, con DEMAND y MUSAN, y la verdad exacta en `truth.json`. Se genera con `build.py` (determinista, verifica el PCM por hash). Un experimento que use otros datos lo justifica en su reporte. Si cambia la construcción, es un set nuevo (v2), no se edita el v1.
 
 Revisado el 2026-10-05. Antes de usar uno, confirma licencia y tamaño en su ficha.
 
