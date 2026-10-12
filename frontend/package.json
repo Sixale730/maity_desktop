@@ -1,6 +1,6 @@
 {
     "name": "maity",
-    "version": "0.2.64",
+    "version": "0.2.65",
     "private": true,
     "main": "electron/main.js",
     "scripts": {
