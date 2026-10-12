@@ -520,6 +520,17 @@ Fuentes (`frontend/src/lib/errorTelemetry.ts`):
   `.jsonl` **síncrono** en disco (el proceso se muere; nada de red ni tracing
   dentro del hook — regla anti-reentrada); en el siguiente arranque se importa
   al outbox y `drain.rs` lo sube como `app.error` con `source:"rust-panic"`.
+  **Ruido de cierre por Windows (desde 0.2.65):** si el panic es el del runner
+  de tao (`…/tao-*/…/event_loop/runner.rs`, mensaje `either event handler is
+  re-entrant…` o `cannot move state from Destroyed`) Y la salida anterior la
+  pidió Windows (`lifecycle::prev_exit_os_driven`: intención `update` /
+  `session_end`, o salida `update` / `os_session_end` / `external_close`), se
+  sube con `status: warning` y `os_close_noise: true`, y **no arma el bundle de
+  incidente**. Es el pánico que tao 0.35 lanza cuando `WM_ENDSESSION` llega con
+  el handler ocupado; el proceso ya se estaba cerrando (update 0.2.63 → 0.2.64,
+  2026-10-12). Faltando cualquiera de las tres condiciones se trata como crash.
+  `prev_panicked` de `app.start` no cambia. Detalle:
+  `docs/CANALES_DISTRIBUCION.md` § Pánico de tao al cerrar por un update.
 
 **Presupuesto por fuente, no compartido (ago-2026):** `window 8 ·
 unhandledrejection 8 · error-boundary 5 · db-init 3` en el JS; los ERROR de

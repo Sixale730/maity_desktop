@@ -389,6 +389,33 @@ pub(crate) fn parse_marker(raw: Option<&str>, current_channel: &str) -> MarkerRe
     }
 }
 
+/// Pura. ¿El proceso anterior terminó porque Windows lo cerró (update de la
+/// Store, fin de sesión, Restart Manager)? Mira la intención durable y la salida
+/// observada, con los mismos motivos que `summarize_prev`. La usa
+/// `panics::import_pending` para no tratar como crash el pánico de tao que ocurre
+/// DENTRO de ese cierre (ver `panics::is_os_close_noise`).
+pub(crate) fn marker_exit_os_driven(marker: &LifecycleMarker) -> bool {
+    let by_intent = marker
+        .exit_intent
+        .as_ref()
+        .is_some_and(|i| matches!(i.reason.as_str(), "update" | "session_end"));
+    let by_exit = marker
+        .exit
+        .as_ref()
+        .is_some_and(|e| matches!(e.reason.as_str(), "update" | "os_session_end" | "external_close"));
+    by_intent || by_exit
+}
+
+/// Como `marker_exit_os_driven`, sobre el marcador que `rotate_at_boot` leyó al
+/// arrancar. Sin marcador usable ⇒ `false` (fail-closed: sin evidencia de un
+/// cierre pedido por Windows, el pánico se trata como crash).
+pub(crate) fn prev_exit_os_driven() -> bool {
+    match BOOT_PREV.get().map(|b| &b.read) {
+        Some(MarkerRead::Ok(prev)) => marker_exit_os_driven(prev),
+        _ => false,
+    }
+}
+
 // ── Rotación al arrancar ───────────────────────────────────────────────────
 
 /// Síncrona, PRIMERA sentencia útil del `setup()` (antes del init de la DB).
@@ -1423,6 +1450,29 @@ mod tests {
             detail: detail.map(Into::into),
             target_version: None,
             at_ms,
+        }
+    }
+
+    #[test]
+    fn marker_exit_os_driven_tabla() {
+        let con = |exit: Option<MarkerExit>, exit_intent: Option<MarkerIntent>| LifecycleMarker {
+            exit,
+            exit_intent,
+            ..marker()
+        };
+        let casos: Vec<(&str, LifecycleMarker, bool)> = vec![
+            ("sin salida ni intención (crash)", marker(), false),
+            ("intención update de la Store", con(None, Some(intent("update", Some("store_auto"), None, T0))), true),
+            ("intención fin de sesión", con(None, Some(intent("session_end", None, Some("shutdown"), T0))), true),
+            ("intención close_app (Restart Manager)", con(None, Some(intent("session_end", None, Some("close_app"), T0))), true),
+            ("salida observada por fin de sesión", con(Some(exit("os_session_end", Some("shutdown"), true)), None), true),
+            ("salida observada external_close", con(Some(exit("external_close", None, true)), None), true),
+            ("salida observada update", con(Some(exit("update", Some("store_button"), true)), None), true),
+            ("salida por la bandeja", con(Some(exit("tray_quit", None, true)), None), false),
+            ("intención desconocida de una versión futura", con(None, Some(intent("otra", None, None, T0))), false),
+        ];
+        for (nombre, m, esperado) in casos {
+            assert_eq!(marker_exit_os_driven(&m), esperado, "caso: {nombre}");
         }
     }
 

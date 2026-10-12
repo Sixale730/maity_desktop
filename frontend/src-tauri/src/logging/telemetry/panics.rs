@@ -47,6 +47,26 @@ pub(crate) fn parse_panic_ts(contents: &str) -> Vec<PanicTs> {
         .collect()
 }
 
+/// Mensajes del runner de tao cuando `WM_ENDSESSION` llega con el handler del
+/// event loop ocupado (o el loop ya destruido). Se comparan por prefijo.
+const TAO_CLOSE_PANICS: [&str; 2] = [
+    "either event handler is re-entrant",
+    "cannot move state from Destroyed",
+];
+
+/// Pura. ¿Este pánico es el del runner de tao al cerrarse por un fin de sesión?
+/// tao 0.35, al recibir `WM_ENDSESSION(TRUE)`, llama `loop_destroyed()` sin la
+/// guarda de re-entrada de `send_event`: si Windows entrega el mensaje con el
+/// hilo principal dentro del handler, hace panic mientras el proceso ya se está
+/// cerrando (update de la Store 0.2.63 → 0.2.64, 2026-10-12). Exige las DOS
+/// cosas —ubicación en el runner de tao y uno de sus mensajes— y `import_pending`
+/// añade la tercera: que la salida anterior la pidiera Windows.
+pub(crate) fn is_os_close_noise(location: &str, message: &str) -> bool {
+    let location = location.replace('\\', "/");
+    let in_tao_runner = location.contains("/tao-") && location.contains("/event_loop/runner.rs");
+    in_tao_runner && TAO_CLOSE_PANICS.iter().any(|m| message.starts_with(m))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -111,6 +131,10 @@ pub async fn import_pending<R: Runtime>(app: &AppHandle<R>) {
         return; // no existe (arranque limpio) o ilegible
     };
 
+    // El proceso anterior terminó porque Windows lo cerró (update, fin de sesión):
+    // el pánico de tao dentro de ese cierre no es un crash (`is_os_close_noise`).
+    let os_driven = super::lifecycle::prev_exit_os_driven();
+
     let mut last_panic: Option<(String, serde_json::Value)> = None;
     for line in contents.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -121,20 +145,35 @@ pub async fn import_pending<R: Runtime>(app: &AppHandle<R>) {
             .and_then(|m| m.as_str())
             .unwrap_or("panic")
             .to_string();
-        last_panic = Some((message.clone(), entry.clone()));
-        let payload = serde_json::json!({
+        let location = entry.get("location").and_then(|l| l.as_str()).unwrap_or("");
+        let noise = os_driven && is_os_close_noise(location, &message);
+        if noise {
+            log::info!("[panics] pánico de tao durante un cierre pedido por Windows: no se arma incidente");
+        } else {
+            last_panic = Some((message.clone(), entry.clone()));
+        }
+        let mut payload = serde_json::json!({
             "source": "rust-panic",
             "name": "RustPanic",
             "message": message,
             "location": entry.get("location").cloned().unwrap_or(serde_json::Value::Null),
             "panic_ts_ms": entry.get("ts_ms").cloned().unwrap_or(serde_json::Value::Null),
         });
+        if noise {
+            payload["os_close_noise"] = serde_json::Value::Bool(true);
+        }
+        // El ruido se sigue subiendo (la señal no se pierde), pero como aviso.
+        let status = if noise {
+            super::status::TelemetryStatus::Warning
+        } else {
+            super::status::TelemetryStatus::Error
+        };
         super::emit::emit_event(
             app,
             super::context::process_session_id(),
             super::catalog::APP_ERROR,
             payload,
-            Some(super::status::TelemetryStatus::Error),
+            Some(status),
             Some(&message),
             None,
         )
@@ -207,6 +246,27 @@ mod tests {
         );
         let got = parse_panic_ts(contents);
         assert_eq!(got, vec![PanicTs { ts_ms: 5000, thread: Some("main".into()) }]);
+    }
+
+    #[test]
+    fn is_os_close_noise_tabla() {
+        const WIN: &str = r"C:\Users\x\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tao-0.35.2\src\platform_impl\windows\event_loop\runner.rs:246:18";
+        const POSIX: &str = "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tao-0.36.0/src/platform_impl/windows/event_loop/runner.rs:250:9";
+        const REENTRANT: &str =
+            "either event handler is re-entrant (likely), or no event handler is registered (very unlikely)";
+        let casos: &[(&str, &str, &str, bool)] = &[
+            ("re-entrada en el runner de tao (ruta Windows)", WIN, REENTRANT, true),
+            ("loop ya destruido en el runner de tao", WIN, "cannot move state from Destroyed", true),
+            ("otra versión de tao, ruta POSIX", POSIX, REENTRANT, true),
+            ("otro pánico dentro del runner de tao", WIN, "cannot move state to Uninitialized", false),
+            ("mismo mensaje fuera de tao", r"frontend\src-tauri\src\lib.rs:10:5", REENTRANT, false),
+            ("tao, pero otro archivo", r"C:\x\tao-0.35.2\src\platform_impl\windows\window.rs:1:1", REENTRANT, false),
+            ("pánico propio", r"frontend\src-tauri\src\audio\pipeline.rs:42:9", "Duration 2100120ms is outside of session audio range", false),
+            ("sin ubicación", "unknown", REENTRANT, false),
+        ];
+        for &(nombre, location, message, esperado) in casos {
+            assert_eq!(is_os_close_noise(location, message), esperado, "caso: {nombre}");
+        }
     }
 
     #[test]
