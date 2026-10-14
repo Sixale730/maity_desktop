@@ -79,6 +79,48 @@ fragmentación excesiva de hablantes, pendiente de ajustar y validar con
 anotaciones. El éxito del protocolo no valida la calidad de la agrupación.
 Esta corrección elimina trabajo repetido, pero no acelera la inferencia del modelo.
 
+### Experimentos de rendimiento y agrupación (14 de octubre de 2026)
+
+Pruebas secuenciales mediante la C API de sherpa-onnx 1.12.15 sobre el mismo
+canal de micrófono de 261,9306875 s, en Windows x64, Ryzen 5 5600H (6 núcleos,
+12 hilos) y 16 GiB de RAM. Una ejecución por configuración, sin controlar la
+caché del sistema; tiempos de inferencia, excluyendo carga de modelos (<1 s).
+El audio era un podcast con tres personas, sin intervalos anotados por persona.
+
+| Embedding | Hilos | Agrupación | Inferencia | Grupos finales |
+| --- | ---: | --- | ---: | ---: |
+| ERes2Net | 1 | Automática, umbral 0,5 | 97,21 s | 17 |
+| ERes2Net | 2 | Automática, umbral 0,5 | 66,81 s | 17 |
+| ERes2Net | 2 | Número solicitado: 3 | 67,33 s | 3 |
+| ERes2Net | 2 | Automática, umbral 0,8 | 58,44 s | 7 |
+| NeMo TitaNet small | 1 | Automática, umbral 0,5 | 38,57 s | 14 |
+| NeMo TitaNet small | 2 | Número solicitado: 3 | 31,40 s | 2 |
+
+Con ERes2Net y umbral 0,5, dos hilos redujeron el tiempo de pared un 31,3% y
+produjeron exactamente los mismos 53 turnos que un hilo. El tiempo acumulado
+de CPU subió de 96,64 a 132,64 s (+37,3%); falta evaluar el consumo energético.
+La mayor parte del tiempo corresponde a embeddings. No se atribuye la diferencia
+de tiempo con umbral 0,8 al umbral: la agrupación final solo tarda milisegundos.
+
+Solicitar tres grupos no demostró una separación correcta: con ERes2Net uno
+solo contenía 0,42 s de voz; con TitaNet quedaron dos grupos y uno contenía
+también solo 0,42 s. No se adopta TitaNet por velocidad ni se considera resuelta
+la calidad por obtener el número esperado. Los valores de producción siguen
+siendo ERes2Net, un hilo y agrupación automática con umbral 0,5.
+
+Siguiente validación: seis intervenciones de aproximadamente 20 s en orden
+A → B → C → A → B → C, con tres voces distintas, sin música ni solapamientos,
+anotando los intervalos reales. Si se reproduce un podcast, capturar el canal
+de sistema. Comprobar tanto la separación entre personas como que cada persona
+conserve su etiqueta al volver a hablar. Es una prueba diagnóstica; no sustituye
+el corpus anotado requerido para lanzamiento.
+
+El harness y los reportes de desarrollo están en `target/diarization-tuning/`
+(ignorados por Git). El modelo alternativo se obtuvo del
+[asset oficial de TitaNet small](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx),
+SHA-256 `ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e`.
+No se modificaron los modelos instalados ni el manifiesto de producción.
+
 Verificación local: 634 pruebas del frontend, 25 pruebas Rust de diarización
 dentro de la aplicación y 3 pruebas del helper aprobadas. El build integrado de
 Tauri en modo CPU/debug generó MSI/NSIS y pasó los controles de dependencias,
