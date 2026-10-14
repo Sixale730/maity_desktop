@@ -21,6 +21,23 @@ use super::models::*;
 // API Commands for Tauri
 
 #[tauri::command]
+pub async fn api_resolve_local_meeting_id(
+    state: tauri::State<'_, AppState>,
+    idempotency_key: String,
+) -> Result<Option<String>, String> {
+    // Keep the account stable until the result is returned. Never accept an
+    // owner ID supplied by the webview or resolve a different account's key.
+    let account = state.current_user_id.read().await;
+    super::local_meeting_lookup::resolve_local_meeting_id(
+        state.db_manager.pool(),
+        account.as_deref(),
+        &idempotency_key,
+    )
+    .await
+    .map_err(|_| "local_meeting_lookup_failed".into())
+}
+
+#[tauri::command]
 pub async fn api_get_meetings<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,

@@ -1256,7 +1256,23 @@ export async function getOmiConversation(conversationId: string): Promise<OmiCon
     throw error;
   }
 
-  return data;
+  const conversation = data as OmiConversation | null;
+  // Detail loads (?id=, post-sync navigation and live refreshes) bypass the
+  // merged list. Recover the SQLite identity using only the exact sync key;
+  // a cloud UUID is never a local meeting ID. Rust scopes this lookup to the
+  // active account and rejects ambiguous matches.
+  if (conversation?.idempotency_key) {
+    try {
+      const localId = await invoke<string | null>('api_resolve_local_meeting_id', {
+        idempotencyKey: conversation.idempotency_key,
+      });
+      if (localId) return { ...conversation, _localId: localId };
+    } catch {
+      // Cloud reading remains usable if local storage is temporarily unavailable.
+      console.warn('Could not resolve the local recording for this conversation.');
+    }
+  }
+  return conversation;
 }
 
 /**

@@ -1649,6 +1649,7 @@ pub fn run() {
             ollama::delete_ollama_model,
             ollama::get_ollama_model_context,
             api::api_get_meetings,
+            api::api_resolve_local_meeting_id,
             api::api_get_meetings_overview,
             api::api_search_transcripts,
             api::api_get_profile,

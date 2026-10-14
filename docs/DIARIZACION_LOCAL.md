@@ -14,6 +14,11 @@ renombrar hablantes y reproducir sus turnos. Reprocesar crea una generación nue
 y reinicia los nombres; el resultado anterior se conserva hasta publicar el nuevo.
 Una conversación que solo existe en la nube no ofrece estos controles.
 
+Al sincronizar y al abrir un enlace al detalle de la nube, la aplicación recupera
+el ID local por la clave exacta de sincronización y la cuenta activa. Ese vínculo
+permite mostrar **Hablantes** también después de terminar el análisis o reabrir
+la conversación; no se deduce por el título ni por la hora de grabación.
+
 Los hablantes se estiman por separado en cada canal. Un mismo número en dos
 canales no identifica a la misma persona. Los intervalos ambiguos muestran una
 atribución mixta o desconocida. Se conservan texto, tiempos, IDs y procedencia de

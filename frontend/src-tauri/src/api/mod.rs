@@ -4,6 +4,7 @@ pub mod endpoints;
 pub mod finalize;
 pub mod http;
 pub mod meetings_overview;
+pub mod local_meeting_lookup;
 pub mod regenerate_minutes;
 pub mod retry_analysis;
 

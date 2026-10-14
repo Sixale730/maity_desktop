@@ -17,6 +17,15 @@ import {
 import { logPoll } from '@/lib/diagnostics';
 import { PRICING_URL } from '@/lib/quotaErrors';
 
+function preserveLocalMeetingId(previous: OmiConversation | null, next: OmiConversation): OmiConversation {
+  // A cloud refresh can succeed while the optional SQLite lookup is unavailable.
+  // Preserve a proven association only for the same cloud conversation.
+  return previous?.id === next.id && previous.user_id && previous.user_id === next.user_id
+    && previous._localId && !next._localId
+    ? { ...next, _localId: previous._localId }
+    : next;
+}
+
 function ConversationsContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -58,7 +67,7 @@ function ConversationsContent() {
         try {
           const conv = await getOmiConversation(idParam);
           if (conv) {
-            setSelectedConversation(conv);
+            setSelectedConversation((previous) => preserveLocalMeetingId(previous, conv));
             return;
           }
           console.warn(`Conversation not found (attempt ${attempt + 1}):`, idParam);
@@ -125,7 +134,9 @@ function ConversationsContent() {
           hasV4: !!cloudConv.communication_feedback_v4,
           hasMinuta: !!cloudConv.meeting_minutes_data,
         });
-        setSelectedConversation(cloudConv);
+        // The completed finalize job proves this exact local/cloud association.
+        // Keep it even if the optional local lookup during cloud fetch failed.
+        setSelectedConversation({ ...cloudConv, _localId: meetingId });
         // Actualizar URL: ?localId=X → ?id=cloudId. router.replace evita
         // ensuciar el historial del browser con la version intermedia.
         router.replace(`/conversations?id=${cloudId}`);
@@ -206,7 +217,7 @@ function ConversationsContent() {
   };
 
   const handleConversationUpdate = (updated: OmiConversation) => {
-    setSelectedConversation(updated);
+    setSelectedConversation((previous) => preserveLocalMeetingId(previous, updated));
   };
 
   if (isLoadingFromParam) {
