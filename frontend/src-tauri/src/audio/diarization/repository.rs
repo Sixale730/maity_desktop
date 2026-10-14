@@ -193,6 +193,12 @@ fn code(reason: &str) -> &str {
         | "helper_crash"
         | "watchdog_timeout"
         | "invalid_output"
+        | "invalid_helper_duration"
+        | "invalid_helper_identity"
+        | "invalid_helper_output"
+        | "invalid_channel_duration"
+        | "protocol_error"
+        | "process_output_limit"
         | "decode_failed"
         | "stale_transcript"
         | "stale_audio"
@@ -211,8 +217,18 @@ pub async fn defer(pool: &SqlitePool, user: &str, id: &str, reason: &str) -> Res
 }
 
 pub async fn fail(pool: &SqlitePool, user: &str, id: &str, reason: &str) -> Result<bool, String> {
-    Ok(sqlx::query("UPDATE diarization_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,error_code=?,updated_at=datetime('now') WHERE id=? AND user_id=? AND status='processing' AND EXISTS(SELECT 1 FROM meetings m WHERE m.id=meeting_id AND m.user_id=?)")
-        .bind(code(reason)).bind(id).bind(user).bind(user).execute(pool).await.map_err(db_error)?.rows_affected()==1)
+    let deterministic = matches!(
+        reason,
+        "invalid_helper_duration"
+            | "invalid_helper_identity"
+            | "invalid_helper_output"
+            | "invalid_channel_duration"
+            | "protocol_error"
+            | "invalid_output"
+            | "process_output_limit"
+    );
+    Ok(sqlx::query("UPDATE diarization_jobs SET status=CASE WHEN ? OR attempts>=3 THEN 'failed' ELSE 'pending' END,error_code=?,updated_at=datetime('now') WHERE id=? AND user_id=? AND status='processing' AND EXISTS(SELECT 1 FROM meetings m WHERE m.id=meeting_id AND m.user_id=?)")
+        .bind(deterministic).bind(code(reason)).bind(id).bind(user).bind(user).execute(pool).await.map_err(db_error)?.rows_affected()==1)
 }
 
 pub async fn skip(pool: &SqlitePool, user: &str, id: &str, reason: &str) -> Result<bool, String> {
@@ -616,6 +632,54 @@ mod tests {
         .await
         .is_err());
         assert_eq!(queue(&pool, false).await.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn deterministic_failures_stop_after_one_attempt_and_explicit_retry_resets_budget() {
+        let pool = fixture().await;
+        let original = queue(&pool, false).await;
+        complete(&pool, &original).await;
+        let job = queue(&pool, true).await;
+        for reason in [
+            "invalid_helper_duration",
+            "invalid_helper_identity",
+            "invalid_helper_output",
+            "invalid_channel_duration",
+            "protocol_error",
+            "invalid_output",
+            "process_output_limit",
+        ] {
+            assert!(claim(&pool, "u", &job.id).await.unwrap());
+            assert!(fail(&pool, "u", &job.id, reason).await.unwrap());
+            let failed = status(&pool, "u", "m").await.unwrap().unwrap();
+            assert_eq!(failed.status, "failed");
+            assert_eq!(failed.attempts, 1);
+            assert_eq!(failed.error_code.as_deref(), Some(reason));
+            assert!(next_pending(&pool, "u").await.unwrap().is_none());
+            assert_eq!(
+                get_result(&pool, "u", "m").await.unwrap().unwrap().id,
+                original.id
+            );
+            let retry = queue(&pool, false).await;
+            assert_eq!(retry.id, job.id);
+            assert_eq!(retry.status, "pending");
+            assert_eq!(retry.attempts, 0);
+        }
+        // Native/transient failures retain their existing bounded retry policy.
+        for attempt in 1..=MAX_ATTEMPTS {
+            assert!(claim(&pool, "u", &job.id).await.unwrap());
+            assert!(fail(&pool, "u", &job.id, "helper_failed").await.unwrap());
+            let state = status(&pool, "u", "m").await.unwrap().unwrap();
+            assert_eq!(state.attempts, attempt);
+            assert_eq!(
+                state.status,
+                if attempt < MAX_ATTEMPTS {
+                    "pending"
+                } else {
+                    "failed"
+                }
+            );
+        }
     }
 
     #[tokio::test]

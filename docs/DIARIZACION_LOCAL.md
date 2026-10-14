@@ -34,6 +34,13 @@ las filas originales. Los nombres y resultados no se sincronizan con la nube.
   tamaño y SHA-256 en `diarization-helper/model-pack.json`; instalación atómica.
 - Cada canal se decodifica a WAV mono 16 kHz conservando silencios y se agrupa
   completo, con límite de 90 minutos. Nunca se reinician IDs por ventanas de audio.
+- La duración del resultado se valida contra las muestras PCM del WAV y entre
+  canales. La duración declarada por MP4/AAC es solo una referencia previa para
+  el límite y el tiempo máximo de ejecución; puede diferir por padding o marcas
+  de tiempo. No se usa para descartar una inferencia válida.
+- Los errores deterministas de validación del resultado terminan al primer
+  intento y conservan su código. El usuario puede reintentar explícitamente;
+  los fallos transitorios mantienen el máximo de tres intentos automáticos.
 - SQLite incorpora tablas separadas de trabajos, resultados, hablantes, turnos y
   asignaciones. La publicación es transaccional y comprueba propietario,
   generación y huellas del audio y de la transcripción.
@@ -60,6 +67,17 @@ proceso. Incluye comandos reproducibles y un harness de benchmark de desarrollo.
 Las pruebas de alineación y SQLite cubren solapes, aislamiento de cuentas,
 generaciones y conservación del resultado anterior. Las de UI cubren controles,
 reproducción y respuestas tardías después de cambiar de cuenta.
+
+Regresión del 14 de octubre: un MP4 de 261,62 s declarados produjo 4.190.891
+muestras mono a 16 kHz (261,9306875 s). La comparación anterior con tolerancia
+de 0,1 s descartaba el resultado y repetía la inferencia tres veces (~100 s por
+intento). Se cubren esta diferencia y el rechazo de canales PCM incompatibles.
+La ejecución directa del helper sobre ese canal terminó en 113,57 s (RTF 0,434,
+353 MiB de RSS máximo), con duración exacta y límites de turnos válidos. Devolvió
+17 grupos y 53 turnos. El usuario confirmó que hablaron 3 personas: hay
+fragmentación excesiva de hablantes, pendiente de ajustar y validar con
+anotaciones. El éxito del protocolo no valida la calidad de la agrupación.
+Esta corrección elimina trabajo repetido, pero no acelera la inferencia del modelo.
 
 Verificación local: 634 pruebas del frontend, 25 pruebas Rust de diarización
 dentro de la aplicación y 3 pruebas del helper aprobadas. El build integrado de

@@ -300,6 +300,18 @@ async fn process_next<R: Runtime>(
                     )
                     .await;
                 }
+                "invalid_helper_duration"
+                | "invalid_helper_identity"
+                | "invalid_helper_output"
+                | "invalid_channel_duration"
+                | "protocol_error"
+                | "invalid_output"
+                | "process_output_limit" => {
+                    // Repeating deterministic validation failures with unchanged
+                    // audio/model/config cannot repair them. Preserve the code
+                    // and wait for an explicit retry instead of burning CPU.
+                    let _ = repository::fail(pool, user, &job.id, &reason).await;
+                }
                 _ => {
                     let _ = repository::fail(
                         pool,
@@ -399,10 +411,7 @@ async fn execute<R: Runtime>(
                 .await
                 .map_err(|_| "temp_cleanup_failed")?;
         }
-        let decoded_duration = outputs.iter().map(|o| o.duration).fold(0.0, f64::max);
-        if outputs.iter().any(|o| (o.duration - duration).abs() > 0.1) {
-            return Err("invalid_helper_duration".into());
-        }
+        let decoded_duration = alignment::validated_channel_duration(&outputs)?;
         emit_stage(app, job, "processing", "aligning").await;
         let enrichment = alignment::normalize_and_align(
             &job.meeting_id,

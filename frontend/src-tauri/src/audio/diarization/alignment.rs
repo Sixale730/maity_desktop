@@ -5,6 +5,26 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A helper consumes 16 kHz PCM. Only one input sample of boundary rounding is allowed.
 const SAMPLE_TOLERANCE: f64 = 1.0 / 16_000.0;
 
+/// Channels decoded from one interleaved recording share the same PCM timeline.
+/// MP4/AAC container duration can differ from that timeline due to padding and
+/// timestamps; it is a preflight estimate, never a result-validation reference.
+pub fn validated_channel_duration(channels: &[ChannelTurns]) -> Result<f64, String> {
+    let Some(first) = channels.first() else {
+        return Err("invalid_channel_duration".into());
+    };
+    if channels.iter().any(|channel| {
+        !channel.duration.is_finite()
+            || channel.duration <= 0.0
+            || (channel.duration - first.duration).abs() > SAMPLE_TOLERANCE
+    }) {
+        return Err("invalid_channel_duration".into());
+    }
+    Ok(channels
+        .iter()
+        .map(|channel| channel.duration)
+        .fold(0.0, f64::max))
+}
+
 pub fn normalize_and_align(
     meeting_id: &str,
     generation: i64,
@@ -150,6 +170,43 @@ fn assign(chunk: &TranscriptInput, turns: &[Turn]) -> Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_pcm_duration_despite_container_padding_but_rejects_channel_mismatch() {
+        // Regression: a real MP4 advertises 261.62s, but decoding yields
+        // 4,190,891 mono frames. Rejecting their 0.31s difference discarded
+        // successful inference and caused three identical expensive retries.
+        let container_duration = 261.62;
+        let pcm_duration = 4_190_891.0 / 16_000.0;
+        assert!(pcm_duration - container_duration > 0.1);
+        let mut channels = vec![
+            ChannelTurns {
+                channel: Channel::Microphone,
+                duration: pcm_duration,
+                turns: vec![],
+            },
+            ChannelTurns {
+                channel: Channel::System,
+                duration: pcm_duration,
+                turns: vec![],
+            },
+        ];
+        assert_eq!(validated_channel_duration(&channels).unwrap(), pcm_duration);
+        assert_eq!(
+            validated_channel_duration(&channels[..1]).unwrap(),
+            pcm_duration
+        );
+        channels[1].duration += 0.5 / 16_000.0;
+        assert!(validated_channel_duration(&channels).is_ok());
+        channels[1].duration += 0.1;
+        assert_eq!(
+            validated_channel_duration(&channels).unwrap_err(),
+            "invalid_channel_duration"
+        );
+        channels[1].duration = f64::NAN;
+        assert!(validated_channel_duration(&channels).is_err());
+        assert!(validated_channel_duration(&[]).is_err());
+    }
     fn chunk(source: &str, start: f64, end: f64) -> TranscriptInput {
         TranscriptInput {
             id: "row".into(),
