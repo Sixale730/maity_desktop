@@ -430,6 +430,8 @@ pub async fn initialize_recording<R: Runtime>(
     trigger: Option<String>,
     device_labels: DeviceLabels,
 ) -> Result<(), String> {
+    // The start gate is already Starting, so no new speaker job can begin.
+    super::diarization::control::cancel_and_wait(None, "recording_active").await?;
     // ── Mediación completa ────────────────────────────────────────────────
     // Estas dos validaciones viven AQUÍ y no en los callers porque esta función
     // es el embudo común de los dos start paths (recording_lifecycle.rs L120 y

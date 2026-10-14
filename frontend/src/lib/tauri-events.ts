@@ -75,6 +75,7 @@ export const TauriEvent = {
   TRANSCRIPTION_COMPLETE: 'transcription-complete',
   TRANSCRIPTION_PRELOAD_COMPLETED: 'transcription-preload-completed',
   TRANSCRIPT_CHUNK_LOSS_DETECTED: 'transcript-chunk-loss-detected',
+  DIARIZATION_STATUS: 'diarization-status',
 
   // ── Coach (live feedback + evaluación + setup) ────────────────────────────
   COACH_TIP_UPDATE: 'coach-tip-update',

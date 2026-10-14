@@ -57,6 +57,8 @@ impl MeetingsRepository {
     }
 
     pub async fn delete_meeting(pool: &SqlitePool, meeting_id: &str) -> Result<bool, SqlxError> {
+        let _audio_lease = crate::audio::diarization::control::audio_mutation_lease(meeting_id, "cancelled")
+            .await.map_err(SqlxError::Protocol)?;
         if meeting_id.trim().is_empty() {
             return Err(SqlxError::Protocol(
                 "meeting_id cannot be empty".to_string(),

@@ -126,6 +126,10 @@ async fn sweep_once<R: Runtime>(app: &AppHandle<R>) {
     let mut failed: u64 = 0;
 
     for (meeting_id, folder_path) in candidates {
+        let Ok(_audio_lease) = super::diarization::control::audio_mutation_lease(&meeting_id, "missing_audio").await else {
+            failed += 1;
+            continue;
+        };
         let folder = std::path::PathBuf::from(&folder_path);
         let removed = tokio::task::spawn_blocking(move || remove_audio_artifacts(&folder)).await;
 

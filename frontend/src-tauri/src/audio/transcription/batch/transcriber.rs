@@ -226,6 +226,7 @@ pub(crate) async fn transcribe_folder<R: Runtime>(
     output_filename: &str,
     opts: &JobOptions,
 ) -> Result<BatchMetrics, BatchError> {
+    let _inference_permit = crate::audio::diarization::control::acquire_asr().await;
     let audio_path = folder.join("audio.mp4");
     if !audio_path.exists() {
         return Err(BatchError::Failed(format!("No existe {}", audio_path.display())));

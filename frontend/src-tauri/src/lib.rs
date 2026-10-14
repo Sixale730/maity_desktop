@@ -1177,6 +1177,7 @@ pub fn run() {
             // para no cruzarse con la auto-recuperación. En F2 los
             // disparadores aún no insertan filas (llegan en F3).
             audio::transcription::batch::planner::spawn(_app.handle().clone());
+            audio::diarization::worker::spawn(_app.handle().clone());
 
             // Auto-update silencioso del canal Store: descarga en segundo plano e
             // instala al abrir o en reposo fuera de la jornada (store_update.rs).
@@ -1540,6 +1541,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            audio::diarization::commands::get_diarization_status,
+            audio::diarization::commands::start_diarization,
+            audio::diarization::commands::cancel_diarization,
+            audio::diarization::commands::get_diarization_result,
+            audio::diarization::commands::rename_diarization_speaker,
+            audio::diarization::commands::install_diarization_models,
+            audio::diarization::commands::get_diarization_audio_path,
             start_recording,
             stop_recording,
             is_recording,

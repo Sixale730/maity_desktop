@@ -464,6 +464,9 @@ pub async fn set_current_user<R: Runtime>(
     let was_logged_out = {
         let mut guard = state.current_user_id.write().await;
         let was = guard.is_none();
+        if guard.as_deref() != Some(user_id.as_str()) {
+            crate::audio::diarization::control::signal(None, "account_changed");
+        }
         *guard = Some(user_id.clone());
         was
     };
@@ -573,6 +576,7 @@ pub async fn clear_current_user<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    crate::audio::diarization::control::signal(None, "account_changed");
     {
         let mut guard = state.current_user_id.write().await;
         *guard = None;

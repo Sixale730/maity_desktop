@@ -88,6 +88,8 @@ pub const TRANSCRIPTION_SUMMARY: &str = "transcription-summary";
 pub const TRANSCRIPTION_COMPLETE: &str = "transcription-complete";
 pub const TRANSCRIPTION_PRELOAD_COMPLETED: &str = "transcription-preload-completed";
 pub const TRANSCRIPT_CHUNK_LOSS_DETECTED: &str = "transcript-chunk-loss-detected";
+/// Owner-scoped persisted job notification. UI refetches status/results.
+pub const DIARIZATION_STATUS: &str = "diarization-status";
 
 // ── Coach (live feedback + evaluación + setup) ─────────────────────────────
 pub const COACH_TIP_UPDATE: &str = "coach-tip-update";
