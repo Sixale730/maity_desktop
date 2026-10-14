@@ -133,6 +133,17 @@ if (process.platform === 'win32') {
     }
 
     console.log('[pre-build] OK: bundled ffmpeg (Windows) ready');
+
+    // Private directory: sherpa's DLLs must never replace Maity's ONNX Runtime.
+    const diarizationResult = spawnSync(process.execPath, [path.join(__dirname, 'stage-diarization-windows.js')], {
+        stdio: 'inherit',
+        shell: false,
+        windowsHide: true,
+    });
+    if (diarizationResult.status !== 0) {
+        console.error('[pre-build] FAIL: could not stage the isolated diarization helper/runtime.');
+        process.exit(1);
+    }
 }
 
 console.log('[pre-build] Running state-access lint...');

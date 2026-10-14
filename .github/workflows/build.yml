@@ -559,6 +559,13 @@ jobs:
 
           Get-ChildItem "frontend/src-tauri/binaries/"
 
+      - name: Stage isolated diarization runtime (Windows)
+        if: contains(inputs.platform, 'windows')
+        shell: pwsh
+        run: |
+          node frontend/scripts/stage-diarization-windows.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build llama-helper sidecar (macOS/Linux)
         if: "!contains(inputs.platform, 'windows')"
         shell: bash

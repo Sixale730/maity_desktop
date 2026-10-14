@@ -393,6 +393,13 @@ jobs:
 
           Get-ChildItem "frontend/src-tauri/binaries/"
 
+      - name: Stage isolated diarization runtime (Windows)
+        if: contains(matrix.platform, 'windows')
+        shell: pwsh
+        run: |
+          node frontend/scripts/stage-diarization-windows.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Build step (with code signing)
       - name: Build Tauri app (with code signing)
         if: github.event.inputs.sign-build == 'true'

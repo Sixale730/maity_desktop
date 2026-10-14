@@ -8,7 +8,8 @@
         "resources": {
             "templates/*.json": "templates/",
             "vcredist/*.dll": "",
-            "binaries/ffmpeg-LICENSE.txt": ""
+            "binaries/ffmpeg-LICENSE.txt": "",
+            "binaries/diarization/*": "diarization/"
         }
     }
 }

@@ -678,6 +678,12 @@ jobs:
           Write-Host "Final binaries directory:"
           Get-ChildItem "frontend/src-tauri/binaries/"
 
+      - name: Stage isolated diarization runtime
+        shell: pwsh
+        run: |
+          node frontend/scripts/stage-diarization-windows.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
