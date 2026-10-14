@@ -1,0 +1,81 @@
+# Diarización local con sherpa-onnx
+
+Implementación inicial, 2026-10-14. Windows x64, ejecución manual sobre una
+grabación guardada y con transcripción local. No activa procesamiento automático.
+La especificación original y los documentos previos están respaldados en
+[Notion](https://app.notion.com/p/3f9c792cf444818fa266f54f45ea066d).
+
+## Uso
+
+En el detalle de una conversación con grabación local, abrir la transcripción,
+descargar los modelos cuando se solicite y pulsar **Identificar hablantes**.
+Elegir micrófono, sistema o ambos. Se pueden cancelar/reintentar trabajos,
+renombrar hablantes y reproducir sus turnos. Reprocesar crea una generación nueva
+y reinicia los nombres; el resultado anterior se conserva hasta publicar el nuevo.
+Una conversación que solo existe en la nube no ofrece estos controles.
+
+Los hablantes se estiman por separado en cada canal. Un mismo número en dos
+canales no identifica a la misma persona. Los intervalos ambiguos muestran una
+atribución mixta o desconocida. Se conservan texto, tiempos, IDs y procedencia de
+las filas originales. Los nombres y resultados no se sincronizan con la nube.
+
+## Ejecución y persistencia
+
+- `diarization-helper/`: ejecutable Rust aislado, C API de sherpa-onnx 1.12.15,
+  ONNX Runtime privado y CPU con un hilo. No requiere Python en la aplicación.
+- `frontend/src-tauri/src/audio/diarization/`: descarga verificada, scheduler,
+  subprocessos, alineación temporal, comandos autenticados y repositorio SQLite.
+- Modelos de segmentación pyannote 3.0 y embeddings ERes2Net, fijados por revisión,
+  tamaño y SHA-256 en `diarization-helper/model-pack.json`; instalación atómica.
+- Cada canal se decodifica a WAV mono 16 kHz conservando silencios y se agrupa
+  completo, con límite de 90 minutos. Nunca se reinician IDs por ventanas de audio.
+- SQLite incorpora tablas separadas de trabajos, resultados, hablantes, turnos y
+  asignaciones. La publicación es transaccional y comprueba propietario,
+  generación y huellas del audio y de la transcripción.
+- Una asignación exige cobertura de voz de al menos 50%, participación del
+  hablante principal de al menos 80% y de cada otro hablante de como máximo 20%.
+  Las duraciones se calculan con uniones de intervalos para no duplicar solapes.
+- ASR comparte un permiso exclusivo y tiene prioridad. Grabación, cambio de
+  cuenta, presión de memoria, política de ausencia y borrado interrumpen el
+  proceso. Un Job Object termina descendientes al cerrar la aplicación.
+- Antes de cargar, se exige 1 GiB libre adicional al piso de memoria existente
+  (mínimo 512 MiB). Es un presupuesto provisional sujeto a las mediciones largas.
+- Los archivos temporales se eliminan al terminar; el siguiente arranque limpia
+  directorios abandonados de trabajos. La retención ordinaria del audio conserva
+  los resultados calculados; borrar la reunión elimina también su enriquecimiento.
+- Los eventos tipados de estado invalidan las consultas de la cuenta/reunión
+  correspondiente; el sondeo de estado persistido permite recuperar navegación
+  y reinicios. La inferencia muestra actividad sin porcentajes inventados.
+
+## Verificación y límites de lanzamiento
+
+El [README del helper](../diarization-helper/README.md) registra un smoke real
+con un clip público en inglés, silencio, rechazo de protocolo y terminación del
+proceso. Incluye comandos reproducibles y un harness de benchmark de desarrollo.
+Las pruebas de alineación y SQLite cubren solapes, aislamiento de cuentas,
+generaciones y conservación del resultado anterior. Las de UI cubren controles,
+reproducción y respuestas tardías después de cambiar de cuenta.
+
+Verificación local: 634 pruebas del frontend, 25 pruebas Rust de diarización
+dentro de la aplicación y 3 pruebas del helper aprobadas. El build integrado de
+Tauri en modo CPU/debug generó MSI/NSIS y pasó los controles de dependencias,
+presupuesto de bundles y arranque. Es un build de desarrollo sin firma de release.
+Comandos para reproducir desde la raíz:
+
+```powershell
+cargo test -p maity-desktop --lib audio::diarization -- --test-threads=1
+cargo test --manifest-path diarization-helper/Cargo.toml --locked
+cd frontend
+$env:TAURI_GPU_FEATURE='none'
+pnpm.cmd run tauri:build:debug
+```
+
+**Pendiente antes de validar un lanzamiento general:** corpus anotado de español
+(20 clips / 60 minutos), DER, precisión y cobertura de atribución, stress de
+60/90 minutos, memoria total en equipos de 8 GiB y prueba de instalación limpia
+NSIS/MSIX. El smoke corto no demuestra esos objetivos. La calidad del embedding
+entrenado en chino para conversaciones en español requiere esa evaluación.
+
+Los pesos no se distribuyen con el instalador; se descargan una vez y la
+inferencia posterior puede funcionar sin conexión. Licencias, procedencia y
+avisos redistribuibles están en `diarization-helper/licenses/` y sus manifiestos.

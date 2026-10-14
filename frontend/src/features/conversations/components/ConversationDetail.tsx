@@ -807,6 +807,8 @@ export function ConversationDetail({ conversation: initialConversation, onClose,
           <Card>
             <CardContent className="p-0">
               <TranscriptSection
+                localMeetingId={conversation._localId ?? initialConversation._localId ?? (isLocalOnly ? conversation.id : undefined)}
+                ownerId={maityUser?.id}
                 segments={segments}
                 loading={loadingSegments && !segmentsError}
                 fallbackText={conversation.transcript_text}

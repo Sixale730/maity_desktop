@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { User, Bot } from 'lucide-react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { OmiTranscriptSegment } from '../../services/conversations.service';
+import { SavedRecordingTranscript } from './SavedRecordingTranscript';
 
 interface TranscriptSectionProps {
+  localMeetingId?: string;
+  ownerId?: string;
   segments: OmiTranscriptSegment[] | undefined;
   loading: boolean;
   fallbackText?: string | null;
@@ -31,7 +34,19 @@ function resolveSpeakerLabel(segment: OmiTranscriptSegment, userName?: string): 
   return segment.is_user ? (userName || 'Tú') : 'Interlocutor';
 }
 
-export function TranscriptSection({
+export function TranscriptSection(props: TranscriptSectionProps) {
+  const transcript = <BaseTranscriptSection {...props} />;
+  // The merged list supplies the SQLite ID. Cloud UUIDs and segment IDs must
+  // never be treated as local recording identities.
+  if (!props.localMeetingId || !props.ownerId) return transcript;
+  return <SavedRecordingTranscript key={`${props.ownerId}:${props.localMeetingId}`}
+    meetingId={props.localMeetingId} ownerId={props.ownerId}
+    sourceHighlight={props.highlightedSegment?.nonce}>
+    {transcript}
+  </SavedRecordingTranscript>;
+}
+
+function BaseTranscriptSection({
   segments,
   loading,
   fallbackText,

@@ -12,6 +12,10 @@ export interface Transcript {
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
   // Speaker identification (user=mic, interlocutor=system)
   source_type?: 'user' | 'interlocutor';
+  // Optional local-only enrichment. Do not serialize these into cloud payloads.
+  speaker_id?: string;
+  speaker_label?: string;
+  speaker_assignment?: 'assigned' | 'mixed' | 'unknown';
 }
 
 export interface TranscriptUpdate {
