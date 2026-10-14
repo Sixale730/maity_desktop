@@ -1,0 +1,51 @@
+Maity local speaker diarization
+
+sherpa-onnx 1.12.15, Copyright (c) 2022-2025 Xiaomi Corporation and contributors.
+Apache License 2.0; see SHERPA-ONNX-APACHE-2.0.txt.
+https://github.com/k2-fsa/sherpa-onnx/tree/v1.12.15
+
+ONNX Runtime, Copyright (c) Microsoft Corporation.
+MIT License; see ONNXRUNTIME-MIT.txt.
+https://github.com/microsoft/onnxruntime
+ONNX Runtime's own bundled dependency notices are in ONNXRUNTIME-THIRD-PARTY.txt.
+
+Native dependencies from sherpa-onnx 1.12.15's pinned build recipes:
+- kaldi-native-fbank 1.22.3 (Apache-2.0), Fangjun Kuang and contributors.
+  https://github.com/csukuangfj/kaldi-native-fbank/tree/v1.22.3
+  See KALDI-FBANK-APACHE-2.0.txt.
+- kaldi-decoder 0.2.10 (Apache-2.0), Kaldi and k2 contributors.
+  https://github.com/k2-fsa/kaldi-decoder/tree/v0.2.10
+  See KALDI-DECODER-APACHE-2.0.txt.
+- simple-sentencepiece 0.7 (Apache-2.0), its contributors.
+  https://github.com/pkufool/simple-sentencepiece/tree/v0.7
+  See SIMPLE-SENTENCEPIECE-APACHE-2.0.txt.
+- OpenFst, sherpa-onnx-2024-06-19 (Apache-2.0), Copyright 2005-2015 Google, Inc.
+  https://github.com/csukuangfj/openfst/tree/sherpa-onnx-2024-06-19
+  See OPENFST-APACHE-2.0.txt and SHERPA-ONNX-APACHE-2.0.txt for the full license.
+- Eigen 3.4.0 (MPL-2.0), Eigen contributors.
+  Unmodified corresponding source: https://gitlab.com/libeigen/eigen/-/tree/3.4.0
+  See EIGEN-MPL-2.0.txt.
+- KISS FFT, revision febd4caeed32e33ad8b2e0bb5ea77542c40f18ec (BSD-3-Clause).
+  Copyright (c) 2003-2010 Mark Borgerding. All rights reserved.
+  https://github.com/mborgerding/kissfft/tree/febd4caeed32e33ad8b2e0bb5ea77542c40f18ec
+  See KISSFFT-BSD-3-Clause.txt and KISSFFT-BSD-3-Clause-license.txt.
+
+pyannote segmentation-3.0, Copyright (c) 2022 CNRS.
+MIT License; see PYANNOTE-MIT.txt. ONNX conversion by sherpa-onnx contributors.
+The exact conversion revision, source license URL, and weight hash are recorded
+in model-pack.json. This is a segmentation model, not Community-1.
+
+3D-Speaker ERes2Net base, Alibaba DAMO Academy / 3D-Speaker contributors.
+Apache License 2.0 (the same text as SHERPA-ONNX-APACHE-2.0.txt).
+The original model card explicitly declares Apache License 2.0:
+https://modelscope.cn/models/iic/speech_eres2net_base_sv_zh-cn_3dspeaker_16k
+ModelScope API metadata and the model README were checked on 2026-10-14.
+ONNX conversion by sherpa-onnx contributors; see model-pack.json for its revision.
+Reference: Chen et al., An Enhanced Res2Net with Local and Global Feature Fusion
+for Speaker Verification, Interspeech 2023.
+Reference: Zheng et al., 3D-Speaker: A Large-Scale Multi-Device, Multi-Distance,
+and Multi-Dialect Corpus for Speech Representation Disentanglement, 2023.
+
+Model weights are downloaded only at the user's request; the application ships
+the helper, native runtime, this notice, and model manifest. Speaker identities
+are local to a recording and do not recognize named people.

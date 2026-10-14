@@ -1,0 +1,60 @@
+{
+  "recorded_date": "2026-10-14",
+  "hardware": "AMD Ryzen 5 5600H with Radeon Graphics",
+  "fixture": {
+    "url": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/1-two-speakers-en.wav",
+    "sha256": "f1c877dc01595e28be7147bf2fe38e5268147a868bf3fdb5c37b97f5940e21f3",
+    "size_bytes": 512044,
+    "sample_rate": 16000,
+    "frame_count": 256000,
+    "language": "English",
+    "purpose": "functional smoke; not a Spanish accuracy benchmark"
+  },
+  "engine_version": "1.12.15",
+  "model_pack_id": "sherpa-pyannote3-eres2net-v1",
+  "settings": {
+    "provider": "cpu",
+    "num_threads": 1,
+    "clustering_threshold": 0.5,
+    "min_duration_on": 0.3,
+    "min_duration_off": 0.5
+  },
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+  "lifecycle": "fresh helper and models per clip; filesystem cache uncontrolled",
+  "aggregate_rtf": 0.2204771750002692,
+  "measurements": [
+    {
+      "clip_index": 0,
+      "duration_secs": 16.0,
+      "wall_secs": 3.527634800004307,
+      "rtf": 0.2204771750002692,
+      "peak_helper_rss_bytes": 158011392,
+      "outcome": "done",
+      "speaker_count": 2,
+      "turns": [
+        {
+          "start_secs": 1.5834687948226929,
+          "end_secs": 3.4059689044952393,
+          "cluster_id": 0
+        },
+        {
+          "start_secs": 4.4015936851501465,
+          "end_secs": 6.460343837738037,
+          "cluster_id": 0
+        },
+        {
+          "start_secs": 9.345969200134277,
+          "end_secs": 11.472219467163086,
+          "cluster_id": 2
+        },
+        {
+          "start_secs": 12.164093971252441,
+          "end_secs": 14.644719123840332,
+          "cluster_id": 2
+        }
+      ]
+    }
+  ],
+  "limitations": "Helper RSS only, not total app memory. No accuracy score or annotation corpus."
+}

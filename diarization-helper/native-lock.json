@@ -1,0 +1,25 @@
+{
+  "version": "1.12.15",
+  "platform": "x86_64-pc-windows-msvc",
+  "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.15/sherpa-onnx-v1.12.15-win-x64-shared-no-tts.tar.bz2",
+  "sha256": "a13c8d0dcbdfc0d13495c81c8948ade823d5eef7f69f79a5d70e00ca88def4e3",
+  "size_bytes": 22465866,
+  "archive_root": "sherpa-onnx-v1.12.15-win-x64-shared-no-tts",
+  "files": [
+    {
+      "filename": "sherpa-onnx-c-api.dll",
+      "sha256": "026bfba969021571b5332cfcea0f18fc4f975088505be923321e2dea83a1d54c",
+      "size_bytes": 2711552
+    },
+    {
+      "filename": "onnxruntime.dll",
+      "sha256": "b9dba35ec85d49c0186332c19a01601ae598ede701b79dcc70de50d4dba36fa6",
+      "size_bytes": 10951200
+    },
+    {
+      "filename": "onnxruntime_providers_shared.dll",
+      "sha256": "ba645bf03bd60df622cf27d6111d1359506a90d0e3b5558f0a271f0b560cf97c",
+      "size_bytes": 22560
+    }
+  ]
+}
