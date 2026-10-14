@@ -121,6 +121,71 @@ El harness y los reportes de desarrollo están en `target/diarization-tuning/`
 SHA-256 `ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e`.
 No se modificaron los modelos instalados ni el manifiesto de producción.
 
+### Pruebas con referencias públicas (14 de octubre de 2026)
+
+Se descargaron dos muestras para medir errores contra anotaciones, además del
+podcast sin referencia. ERes2Net y el runtime instalado permanecen sin cambios.
+
+- [Muestra de pyannote, 30 s](https://github.com/pyannote/pyannote-audio/tree/main/tutorials/assets):
+  `sample.wav` y `sample.rttm`, dos hablantes. Uso diagnóstico local; no se
+  redistribuye el audio ni se presupone que la licencia del código cubra el WAV.
+- [AMI ES2005a, Mix-Headset](https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2005a/audio/ES2005a.Mix-Headset.wav):
+  reunión en inglés; se evaluaron exactamente sus primeros 120 s, cuatro
+  participantes, sin normalización ni remuestreo (PCM16 mono, 16 kHz).
+  [Referencia RTTM](https://github.com/pyannote/AMI-diarization-setup/blob/main/only_words/rttms/train/ES2005a.rttm)
+  derivada de anotaciones humanas, recortada al intervalo de evaluación.
+  Corpus y anotaciones: [AMI Consortium, CC BY 4.0](https://groups.inf.ed.ac.uk/ami/corpus/license.shtml).
+
+DER = (voz omitida + voz de más + confusión de hablante) / segundos de hablante
+de referencia. Integración exacta de intervalos, correspondencia global óptima
+de etiquetas (Hungarian), collar 0, solapamientos incluidos y todo el intervalo
+evaluado, incluidos silencios. El denominador puede superar la duración del
+audio por las voces simultáneas: 24,35 s en la muestra y 133,97 s en AMI.
+Scorer local `target/diarization-tuning/score_rttm.py`: 10 fixtures aprobados
+(permutación, omisiones, falsas alarmas, fragmentación, solapes y límites).
+
+| Audio | Hilos | Agrupación | Inferencia | Grupos / reales | DER |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Muestra 30 s | 1 | Auto 0,5 (actual) | 13,37 s | 4 / 2 | 22,07% |
+| Muestra 30 s | 2 | Auto 0,5 | 4,61 s | 4 / 2 | 22,07% |
+| Muestra 30 s | 2 | Número solicitado: 2 | 4,90 s | 2 / 2 | 48,88% |
+| AMI 120 s | 1 | Auto 0,5 (actual) | 48,36 s | 10 / 4 | 29,62% |
+| AMI 120 s | 2 | Auto 0,8 | 38,95 s | 8 / 4 | 17,86% |
+| AMI 120 s | 2 | Número solicitado: 4 | 40,73 s | 4 / 4 | 13,16% |
+
+Una ejecución por celda, con caché y carga del equipo no controladas; tiempos
+excluyen la carga del modelo. En la muestra, pasar de uno a dos hilos con
+umbral 0,5 conserva exactamente todos los turnos. Indicar el número real mejora
+AMI, pero empeora la muestra corta: el conteo correcto no garantiza identidades
+correctas. Estos datos exploratorios no son una evaluación independiente de
+generalización y no validan conversaciones en español.
+
+**Fallo nativo descubierto:** auto 0,8 en la muestra corta falló dos veces con
+dos hilos y callback; también falló con un hilo y sin callback. Se observó un
+acceso inválido a memoria durante inferencia. El control con un grupo solicitado,
+un hilo y sin callback también falló. La dependencia 1.12.15 contiene
+un defecto de límites en `TopkIndex` cuando la segmentación pide más hablantes
+simultáneos que grupos disponibles, corregido upstream en
+[PR #3628](https://github.com/k2-fsa/sherpa-onnx/pull/3628). Es una explicación
+compatible con el fallo, aún sin pila nativa que pruebe la causa exacta local.
+Antes de adoptar nuevos umbrales, actualizar o parchear el runtime y repetir
+estas muestras, verificando ABI, hashes, empaquetado y cancelación.
+
+Archivos y reportes locales: `target/diarization-tuning/` (ignorados por Git).
+Huellas SHA-256 para reproducir los datos descargados:
+
+| Archivo | SHA-256 |
+| --- | --- |
+| `sample.wav` | `c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e` |
+| `sample.rttm` | `d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87` |
+| `ES2005a.Mix-Headset.wav` | `ac33e7b18ae72931e65dc279af4b129370ad62ca6ed64299b9e35f356e3f8ed8` |
+| `ES2005a.rttm` | `ad3a2bab96682d204bb249a5f333c234ff6e6a681b4a2b43cba147455a9a8643` |
+| `ami120.wav` (recorte local) | `cfe624d48af981fed45beedf6980d72df0e305edf663f65920102dfdbf039592` |
+
+CALLHOME español, MOSLA español y RTVE quedaron como candidatos: sus fuentes
+oficiales requieren acceso o solicitud de licencia. No se descargaron esos
+corpus ni se usaron etiquetas automáticas como referencia humana.
+
 Verificación local: 634 pruebas del frontend, 25 pruebas Rust de diarización
 dentro de la aplicación y 3 pruebas del helper aprobadas. El build integrado de
 Tauri en modo CPU/debug generó MSI/NSIS y pasó los controles de dependencias,
