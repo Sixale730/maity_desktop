@@ -9,7 +9,7 @@ use std::{
 };
 
 const PACK_ID: &str = "sherpa-pyannote3-eres2net-v1";
-const ENGINE_VERSION: &str = "1.12.15";
+const ENGINE_VERSION: &str = "1.13.8";
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 const MAX_SAMPLES: u32 = 5400 * 16000;
 
@@ -142,6 +142,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn engine_version_matches_pack_and_pinned_runtime() {
+        let pack: serde_json::Value =
+            serde_json::from_str(include_str!("../model-pack.json")).unwrap();
+        let native: serde_json::Value =
+            serde_json::from_str(include_str!("../native-lock.json")).unwrap();
+        assert_eq!(pack["id"], PACK_ID);
+        assert_eq!(pack["engine_version"], ENGINE_VERSION);
+        assert_eq!(native["version"], ENGINE_VERSION);
+    }
     fn valid() -> serde_json::Value {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../model-pack.json")).unwrap();

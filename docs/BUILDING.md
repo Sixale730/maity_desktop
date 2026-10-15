@@ -1,5 +1,14 @@
 # Building Maity from Source
 
+The isolated Windows diarization helper pins sherpa-onnx 1.13.8 and its CPU
+ONNX Runtime 1.28.2 in `diarization-helper/native-lock.json`. This ORT build
+uses the Windows 10+ system `dxgi.dll` for device discovery, loaded only in
+the helper process when diarization runs. The import guard permits DXGI only
+for the exact private `binaries/diarization/onnxruntime.dll` whose size and
+SHA-256 match that manifest before signing. DirectML, D3D12 and DXCore remain
+blocked, CRT closure is still checked, and Maity's main EXE retains its full
+delay-load guard. Staging runs the exception's negative tests before packaging.
+
 This guide provides detailed instructions for building Maity from source on different operating systems.
 
 <details>

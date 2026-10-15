@@ -22,6 +22,7 @@ function valid(file, expected) {
     && crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === expected.sha256;
 }
 function main() {
+  run(process.execPath, ['--test', path.join(__dirname, 'diarization-import-policy.test.js')]);
   fs.mkdirSync(cache, { recursive: true });
   const archive = path.join(cache, 'native.tar.bz2');
   if (!valid(archive, lock)) {

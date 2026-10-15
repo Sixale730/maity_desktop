@@ -1,4 +1,4 @@
-//! Minimal C ABI from sherpa-onnx v1.12.15 sherpa-onnx/c-api/c-api.h.
+//! Minimal C ABI from sherpa-onnx v1.13.8 sherpa-onnx/c-api/c-api.h.
 //! Struct layouts and symbol names are pinned alongside the native archive.
 use crate::{Request, Turn, ENGINE_VERSION};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -11,13 +11,26 @@ struct ModelConfig {
     provider: *const c_char,
 }
 #[repr(C)]
+struct PyannoteConfig {
+    model: *const c_char,
+    window_shift_ratio: f32,
+}
+#[repr(C)]
+struct SegmentationConfig {
+    pyannote: PyannoteConfig,
+    num_threads: i32,
+    debug: i32,
+    provider: *const c_char,
+}
+#[repr(C)]
 struct ClusteringConfig {
     num_clusters: i32,
     threshold: f32,
+    compute_confidence: i32,
 }
 #[repr(C)]
 struct Config {
-    segmentation: ModelConfig,
+    segmentation: SegmentationConfig,
     embedding: ModelConfig,
     clustering: ClusteringConfig,
     min_duration_on: f32,
@@ -28,6 +41,7 @@ struct Segment {
     start: f32,
     end: f32,
     speaker: i32,
+    confidence: f32,
 }
 
 struct Owned<T> {
@@ -78,21 +92,25 @@ pub fn diarize(request: &Request, samples: &[f32]) -> Result<Vec<Turn>, &'static
     .map_err(|_| "invalid_model_path")?;
     let cpu = CString::new("cpu").unwrap();
     let config = Config {
-        segmentation: ModelConfig {
-            model: segmentation.as_ptr(),
-            num_threads: 1,
+        segmentation: SegmentationConfig {
+            pyannote: PyannoteConfig {
+                model: segmentation.as_ptr(),
+                window_shift_ratio: 0.1,
+            },
+            num_threads: request.settings.num_threads as i32,
             debug: 0,
             provider: cpu.as_ptr(),
         },
         embedding: ModelConfig {
             model: embedding.as_ptr(),
-            num_threads: 1,
+            num_threads: request.settings.num_threads as i32,
             debug: 0,
             provider: cpu.as_ptr(),
         },
         clustering: ClusteringConfig {
             num_clusters: -1,
             threshold: request.settings.clustering_threshold,
+            compute_confidence: 0,
         },
         min_duration_on: request.settings.min_duration_on,
         min_duration_off: request.settings.min_duration_off,
@@ -201,5 +219,26 @@ pub fn diarize(request: &Request, samples: &[f32]) -> Result<Vec<Turn>, &'static
             });
         }
         Ok(turns)
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn pinned_windows_x64_c_abi_layout() {
+        // Verified against the header shipped in the hash-pinned native archive.
+        assert_eq!(size_of::<PyannoteConfig>(), 16);
+        assert_eq!(size_of::<SegmentationConfig>(), 32);
+        assert_eq!(size_of::<ModelConfig>(), 24);
+        assert_eq!(size_of::<ClusteringConfig>(), 12);
+        assert_eq!(size_of::<Config>(), 80);
+        assert_eq!(offset_of!(Config, embedding), 32);
+        assert_eq!(offset_of!(Config, clustering), 56);
+        assert_eq!(offset_of!(Config, min_duration_on), 68);
+        assert_eq!(size_of::<Segment>(), 16);
+        assert_eq!(offset_of!(Segment, confidence), 12);
     }
 }

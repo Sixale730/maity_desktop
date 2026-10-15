@@ -42,6 +42,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { forbiddenLoadTime } = require('./diarization-import-policy');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const DEFAULT_EXE = path.join(REPO_ROOT, 'target', 'debug', 'maity-desktop.exe');
@@ -205,8 +206,10 @@ for (const target of targets) {
     }
 
     let tables;
+    let bytes;
     try {
-        tables = parseImports(fs.readFileSync(target.file));
+        bytes = fs.readFileSync(target.file);
+        tables = parseImports(bytes);
     } catch (err) {
         console.error(`[lint-exe-imports] no se pudo leer la tabla de imports de ${target.file}: ${err.message}`);
         process.exit(2);
@@ -228,7 +231,11 @@ for (const target of targets) {
 
     // Garantía 1 (solo exe principal): DirectML y cía. nunca de carga.
     if (target.main) {
-        const violations = FORBIDDEN_LOAD_TIME.filter((dll) => loadTime.includes(dll));
+        const forbidden = forbiddenLoadTime(target.file, bytes, REPO_ROOT);
+        if (!forbidden.includes('dxgi.dll') && loadTime.includes('dxgi.dll')) {
+            console.log('[lint-exe-imports] Private diarization ORT hash verified: system DXGI device discovery permitted.');
+        }
+        const violations = forbidden.filter((dll) => loadTime.includes(dll));
         const delayed = FORBIDDEN_LOAD_TIME.filter((dll) => delayLoad.includes(dll));
         if (violations.length > 0) {
             console.error(`[lint-exe-imports] FAIL: ${name} importa en tiempo de CARGA: ${violations.join(', ')}`);
@@ -240,7 +247,7 @@ for (const target of targets) {
             failed = true;
         } else {
             console.log(
-                `[lint-exe-imports] OK ${name}: sin imports de carga de ${FORBIDDEN_LOAD_TIME.join('/')} ` +
+                `[lint-exe-imports] OK ${name}: sin imports de carga de ${forbidden.join('/')} ` +
                 `(delay-load: ${delayed.length ? delayed.join(', ') : 'ninguno'}; ${loadTime.length} DLLs de carga)`
             );
         }
