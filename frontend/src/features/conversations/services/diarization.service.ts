@@ -124,6 +124,7 @@ export function diarizationReason(code: string | null | undefined): string {
     case 'stale_transcript':
     case 'stale_input':
     case 'transcript_changed': return 'La transcripción cambió. Vuelve a identificar los hablantes.';
+    case 'stale_config': return 'La identificación se actualizó. Vuelve a identificar los hablantes con la nueva versión.';
     case 'retry_exhausted': return 'No se pudo completar después de varios intentos. Puedes reintentar.';
     case 'timeout':
     case 'watchdog_timeout':

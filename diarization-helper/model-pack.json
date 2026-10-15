@@ -7,8 +7,8 @@
   "input_format": "mono WAV, PCM signed 16-bit or IEEE float32; original timeline including silence",
   "settings": {
     "provider": "cpu",
-    "num_threads": 1,
-    "clustering_threshold": 0.5,
+    "num_threads": 2,
+    "clustering_threshold": 0.7,
     "min_duration_on": 0.3,
     "min_duration_off": 0.5
   },

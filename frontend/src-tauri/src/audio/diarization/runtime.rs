@@ -403,7 +403,7 @@ pub async fn infer<R: Runtime>(
     let pack = super::models::manifest()?;
     let request = serde_json::json!({"protocol_version":1,"job_id":job.id,"generation":job.generation,
         "model_pack_id":pack.id,"channel":channel,"input_path":wav,"model_dir":model_dir,
-        "settings":{"provider":"cpu","num_threads":1,"clustering_threshold":0.5,"min_duration_on":0.3,"min_duration_off":0.5}});
+        "settings":pack.settings});
     let (output, _) = run(
         app,
         command(helper_path(app)?),

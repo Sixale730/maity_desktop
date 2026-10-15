@@ -13,7 +13,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub struct Manifest {
     pub id: String,
     pub engine_version: String,
+    pub settings: InferenceSettings,
     pub files: Vec<ModelFile>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceSettings {
+    pub provider: String,
+    pub num_threads: i32,
+    pub clustering_threshold: f32,
+    pub min_duration_on: f32,
+    pub min_duration_off: f32,
+}
+impl InferenceSettings {
+    fn valid(&self) -> bool {
+        self.provider == "cpu"
+            && (1..=8).contains(&self.num_threads)
+            && self.clustering_threshold.is_finite()
+            && (0.0..=1.0).contains(&self.clustering_threshold)
+            && [self.min_duration_on, self.min_duration_off]
+                .iter()
+                .all(|value| value.is_finite() && *value >= 0.0)
+    }
 }
 #[derive(Debug, Deserialize)]
 pub struct ModelFile {
@@ -38,6 +59,7 @@ pub fn manifest() -> Result<Manifest, String> {
     ))
     .map_err(|_| "invalid_model_manifest")?;
     if !safe_filename(&pack.id)
+        || !pack.settings.valid()
         || pack.files.is_empty()
         || pack.files.iter().any(|f| {
             !safe_filename(&f.filename)
@@ -62,6 +84,23 @@ pub fn config_fingerprint() -> String {
             .as_bytes()
         )
     )
+}
+/// Installation identity excludes engine/settings: identical weights remain
+/// installed when a new inference configuration ships in an application update.
+fn weights_fingerprint(pack: &Manifest) -> String {
+    let files: Vec<_> = pack
+        .files
+        .iter()
+        .map(|file| (&file.filename, file.size_bytes, &file.sha256))
+        .collect();
+    format!("{:x}", Sha256::digest(serde_json::to_vec(&files).unwrap()))
+}
+
+pub fn require_current_config(fingerprint: &str) -> Result<(), String> {
+    if fingerprint != config_fingerprint() {
+        return Err("stale_config".into());
+    }
+    Ok(())
 }
 fn safe_filename(value: &str) -> bool {
     !value.is_empty()
@@ -150,11 +189,26 @@ async fn ready_marker(dir: &Path, pack: &Manifest, fingerprint: &str) -> bool {
     }
     true
 }
+async fn refresh_ready_marker(dir: &Path, pack: &Manifest) -> Result<bool, String> {
+    let fingerprint = weights_fingerprint(pack);
+    if ready_marker(dir, pack, &fingerprint).await {
+        return Ok(true);
+    }
+    // Migrate the previous full-config marker only after verifying every weight.
+    // A stale/missing marker must never make unchanged weights require download.
+    if !valid(dir, pack).await {
+        return Ok(false);
+    }
+    tokio::fs::write(dir.join("verified.json"), fingerprint)
+        .await
+        .map_err(|_| "model_write_failed".to_string())?;
+    Ok(true)
+}
 pub async fn verify<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let pack = manifest()?;
     let dir = pack_dir(app)?;
     if valid(&dir, &pack).await {
-        tokio::fs::write(dir.join("verified.json"), config_fingerprint())
+        tokio::fs::write(dir.join("verified.json"), weights_fingerprint(&pack))
             .await
             .map_err(|_| "model_write_failed")?;
         update(|s| {
@@ -184,7 +238,7 @@ pub async fn status<R: Runtime>(app: &AppHandle<R>) -> Result<ModelStatus, Strin
         return Ok(snapshot);
     }
     // A completed marker is only a UI hint. Inference and installation always rehash weights.
-    if ready_marker(&pack_dir(app)?, &pack, &config_fingerprint()).await {
+    if refresh_ready_marker(&pack_dir(app)?, &pack).await? {
         snapshot.state = "ready".into();
         snapshot.downloaded_bytes = snapshot.download_bytes;
         snapshot.error = None;
@@ -230,7 +284,7 @@ async fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .await
         .map_err(|_| "model_directory_unavailable")?;
     if valid(&final_dir, &pack).await {
-        tokio::fs::write(final_dir.join("verified.json"), config_fingerprint())
+        tokio::fs::write(final_dir.join("verified.json"), weights_fingerprint(&pack))
             .await
             .map_err(|_| "model_write_failed")?;
         return Ok(());
@@ -241,7 +295,7 @@ async fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .map_err(|_| "model_directory_unavailable")?;
     let result = async {
         download_into(&pack, &staging).await?;
-        tokio::fs::write(staging.join("verified.json"), config_fingerprint())
+        tokio::fs::write(staging.join("verified.json"), weights_fingerprint(&pack))
             .await
             .map_err(|_| "model_write_failed".to_string())
     }
@@ -335,6 +389,44 @@ mod tests {
         assert!(safe_filename("embedding.onnx"));
         assert_eq!(config_fingerprint().len(), 64);
     }
+    #[test]
+    fn settings_round_trip_and_reject_invalid_runtime_values() {
+        let mut settings = manifest().unwrap().settings;
+        let serialized = serde_json::to_value(&settings).unwrap();
+        let source: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../diarization-helper/model-pack.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_value::<InferenceSettings>(serialized).unwrap(),
+            serde_json::from_value::<InferenceSettings>(source["settings"].clone()).unwrap()
+        );
+        assert!(settings.valid());
+        settings.num_threads = 0;
+        assert!(!settings.valid());
+        settings.num_threads = 2;
+        settings.clustering_threshold = f32::NAN;
+        assert!(!settings.valid());
+        settings.clustering_threshold = 0.5;
+        settings.provider = "cuda".into();
+        assert!(!settings.valid());
+    }
+    #[test]
+    fn weights_identity_survives_engine_settings_updates_but_jobs_do_not() {
+        let mut pack = manifest().unwrap();
+        let identity = weights_fingerprint(&pack);
+        pack.engine_version = "next-version".into();
+        pack.settings.num_threads += 1;
+        pack.settings.clustering_threshold = 0.75;
+        assert_eq!(weights_fingerprint(&pack), identity);
+        pack.files[0].size_bytes += 1;
+        assert_ne!(weights_fingerprint(&pack), identity);
+        assert!(require_current_config(&config_fingerprint()).is_ok());
+        assert_eq!(
+            require_current_config("old-config").unwrap_err(),
+            "stale_config"
+        );
+    }
     #[tokio::test]
     async fn ready_requires_matching_marker_and_sizes_and_inference_rehashes() {
         let dir = std::env::temp_dir().join(format!(
@@ -346,6 +438,7 @@ mod tests {
         let pack = Manifest {
             id: "test".into(),
             engine_version: "test".into(),
+            settings: manifest().unwrap().settings,
             files: vec![ModelFile {
                 filename: "model.onnx".into(),
                 url: "https://example.invalid/model".into(),
@@ -375,6 +468,45 @@ mod tests {
             .await
             .unwrap();
         assert!(!ready_marker(&dir, &pack, "config").await);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+    #[tokio::test]
+    async fn previous_marker_migrates_only_after_verifying_existing_weights() {
+        let dir = std::env::temp_dir().join(format!(
+            "maity-diarization-marker-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let bytes = b"valid weights";
+        let pack = Manifest {
+            id: "test".into(),
+            engine_version: "new-engine".into(),
+            settings: manifest().unwrap().settings,
+            files: vec![ModelFile {
+                filename: "model.onnx".into(),
+                url: "https://example.invalid/no-download-needed".into(),
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+                size_bytes: bytes.len() as u64,
+            }],
+        };
+        tokio::fs::write(dir.join("verified.json"), "previous-config")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("model.onnx"), b"wrong weights")
+            .await
+            .unwrap();
+        assert!(!refresh_ready_marker(&dir, &pack).await.unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(dir.join("verified.json"))
+                .await
+                .unwrap(),
+            "previous-config"
+        );
+        tokio::fs::write(dir.join("model.onnx"), bytes)
+            .await
+            .unwrap();
+        assert!(refresh_ready_marker(&dir, &pack).await.unwrap());
+        assert!(ready_marker(&dir, &pack, &weights_fingerprint(&pack)).await);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 }

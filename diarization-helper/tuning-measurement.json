@@ -1,0 +1,544 @@
+{
+  "date": "2026-10-14",
+  "engine_version": "1.13.8",
+  "onnxruntime_version": "1.28.2",
+  "machine": "Windows x64, Ryzen 5 5600H, 6 cores/12 logical CPUs, 16 GiB RAM",
+  "decision": "Retain installed ERes2Net weights; CPU 2 threads; automatic clustering threshold 0.7.",
+  "method": "Exact interval DER, collar 0, overlaps included, global optimal one-to-one speaker mapping.",
+  "sources": {
+    "sample.wav": "https://github.com/pyannote/pyannote-audio/tree/main/tutorials/assets",
+    "ES2005a.Mix-Headset.wav": "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2005a/audio/ES2005a.Mix-Headset.wav",
+    "ES2005a.rttm": "https://github.com/pyannote/AMI-diarization-setup/blob/main/only_words/rttms/train/ES2005a.rttm",
+    "AMI_license": "https://groups.inf.ed.ac.uk/ami/corpus/license.shtml",
+    "alternative_embedding": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/70503b6968275c19ba5bdcba8da82023ee73d9d8/wespeaker_en_voxceleb_resnet34.onnx"
+  },
+  "limitations": [
+    "Exploratory developer C-ABI harness, not whole-app latency or RAM.",
+    "Single execution per configuration, filesystem cache and background load uncontrolled.",
+    "Development clips: sample.wav and ES2005a [0,120). Reserved validation: same meeting [120,240).",
+    "Reserved interval is not an independent meeting, language or speaker population.",
+    "Does not establish Spanish accuracy or general-release quality.",
+    "Alternative WeSpeaker evaluated at two uncalibrated thresholds only; not selected."
+  ],
+  "scorer_sha256": "2048206ad1c9ad479a16abc4c755ee8255328c2735dd94795c60dbe8d9519fba",
+  "scorer_checks": "10 fixtures passed",
+  "runs": [
+    {
+      "name": "v138-short-eres05",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.5,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 5.860217600013129,
+      "infer_cpu_secs": 11.375,
+      "speaker_count": 4,
+      "turn_count": 9,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 22.073131772771738,
+        "miss_seconds": 0.4458390808105426,
+        "false_alarm_seconds": 1.003343162536618,
+        "confusion_seconds": 3.925625343322757,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-short-eres06",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.6,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 6.170707899960689,
+      "infer_cpu_secs": 11.828125,
+      "speaker_count": 3,
+      "turn_count": 9,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 13.58006314820084,
+        "miss_seconds": 0.4243087387084925,
+        "false_alarm_seconds": 1.0661862945556617,
+        "confusion_seconds": 1.81625034332275,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-short-eres07",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.7,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 5.432114899973385,
+      "infer_cpu_secs": 10.75,
+      "speaker_count": 3,
+      "turn_count": 9,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 13.58006314820084,
+        "miss_seconds": 0.4243087387084925,
+        "false_alarm_seconds": 1.0661862945556617,
+        "confusion_seconds": 1.81625034332275,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-short-eres08",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.8,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 5.34244719997514,
+      "infer_cpu_secs": 10.59375,
+      "speaker_count": 1,
+      "turn_count": 1,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 52.156057494866516,
+        "miss_seconds": 1.963123512268063,
+        "false_alarm_seconds": 0.8499999999999979,
+        "confusion_seconds": 9.886876487731936,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-short-eres-known1",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.5,
+        "num_clusters": 1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 4.870513000001665,
+      "infer_cpu_secs": 9.703125,
+      "speaker_count": 1,
+      "turn_count": 1,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 52.156057494866516,
+        "miss_seconds": 1.963123512268063,
+        "false_alarm_seconds": 0.8499999999999979,
+        "confusion_seconds": 9.886876487731936,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-short-wes05",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.5,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "5ef208a9da1453335308a6b6f4e6dfbd7e183a38b604de0a57664f45d257fe94",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 4.398615400015842,
+      "infer_cpu_secs": 8.734375,
+      "speaker_count": 1,
+      "turn_count": 1,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 52.156057494866516,
+        "miss_seconds": 1.963123512268063,
+        "false_alarm_seconds": 0.8499999999999979,
+        "confusion_seconds": 9.886876487731936,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-short-wes07",
+      "input": "sample.wav",
+      "reference": "sample.rttm",
+      "reference_sha256": "d78fe62c69d8e6dcbb42c26adfce83faccb374c5a1e6d987fe37f85f1c173c87",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.7,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 30.0,
+      "input_sha256": "c319b4abca767b124e41432d364fd7df006cb26bb79d09326c487d606a134e6e",
+      "embedding_sha256": "5ef208a9da1453335308a6b6f4e6dfbd7e183a38b604de0a57664f45d257fe94",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 4.665364700020291,
+      "infer_cpu_secs": 9.3125,
+      "speaker_count": 1,
+      "turn_count": 1,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 30.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 2,
+        "der_percent": 52.156057494866516,
+        "miss_seconds": 1.963123512268063,
+        "false_alarm_seconds": 0.8499999999999979,
+        "confusion_seconds": 9.886876487731936,
+        "total_reference_speaker_seconds": 24.349999999999998
+      }
+    },
+    {
+      "name": "v138-ami-eres05",
+      "input": "ami120.wav",
+      "reference": "ES2005a.rttm",
+      "reference_sha256": "ad3a2bab96682d204bb249a5f333c234ff6e6a681b4a2b43cba147455a9a8643",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.5,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 120.0,
+      "input_sha256": "cfe624d48af981fed45beedf6980d72df0e305edf663f65920102dfdbf039592",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 40.40108209999744,
+      "infer_cpu_secs": 78.375,
+      "speaker_count": 10,
+      "turn_count": 16,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 120.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 4,
+        "der_percent": 29.62318942920704,
+        "miss_seconds": 9.057375888824462,
+        "false_alarm_seconds": 6.813615486249345,
+        "confusion_seconds": 23.81519550323486,
+        "total_reference_speaker_seconds": 133.96999999999997
+      }
+    },
+    {
+      "name": "v138-ami-eres06",
+      "input": "ami120.wav",
+      "reference": "ES2005a.rttm",
+      "reference_sha256": "ad3a2bab96682d204bb249a5f333c234ff6e6a681b4a2b43cba147455a9a8643",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.6,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 120.0,
+      "input_sha256": "cfe624d48af981fed45beedf6980d72df0e305edf663f65920102dfdbf039592",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 43.23293570004171,
+      "infer_cpu_secs": 81.578125,
+      "speaker_count": 10,
+      "turn_count": 16,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 120.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 4,
+        "der_percent": 29.308286839074928,
+        "miss_seconds": 8.652375202178954,
+        "false_alarm_seconds": 6.813615486249345,
+        "confusion_seconds": 23.79832118988037,
+        "total_reference_speaker_seconds": 133.96999999999997
+      }
+    },
+    {
+      "name": "v138-ami-eres07",
+      "input": "ami120.wav",
+      "reference": "ES2005a.rttm",
+      "reference_sha256": "ad3a2bab96682d204bb249a5f333c234ff6e6a681b4a2b43cba147455a9a8643",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.7,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 120.0,
+      "input_sha256": "cfe624d48af981fed45beedf6980d72df0e305edf663f65920102dfdbf039592",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 36.18339860002743,
+      "infer_cpu_secs": 71.59375,
+      "speaker_count": 8,
+      "turn_count": 15,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 120.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 4,
+        "der_percent": 21.93951833626981,
+        "miss_seconds": 9.057375888824462,
+        "false_alarm_seconds": 6.7123657914251265,
+        "confusion_seconds": 13.622631034851068,
+        "total_reference_speaker_seconds": 133.96999999999997
+      }
+    },
+    {
+      "name": "v138-heldout-eres05",
+      "input": "ami-heldout120.wav",
+      "reference": "ami-heldout120.rttm",
+      "reference_sha256": "8bfc25b2532523880cee4a9cda5e864a6909fe2ea6c5cc38729a73c791ae04d4",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.5,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 120.0,
+      "input_sha256": "3931cc05fbc9821a18dbb462fcf5abee83f59fa8c5271d1c213f56bac48927a8",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 33.55442189995665,
+      "infer_cpu_secs": 66.359375,
+      "speaker_count": 12,
+      "turn_count": 23,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 120.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 4,
+        "der_percent": 45.33492971776209,
+        "miss_seconds": 8.003870208635945,
+        "false_alarm_seconds": 8.708258552551285,
+        "confusion_seconds": 36.98709548950197,
+        "total_reference_speaker_seconds": 118.45
+      }
+    },
+    {
+      "name": "v138-heldout-eres07",
+      "input": "ami-heldout120.wav",
+      "reference": "ami-heldout120.rttm",
+      "reference_sha256": "8bfc25b2532523880cee4a9cda5e864a6909fe2ea6c5cc38729a73c791ae04d4",
+      "settings": {
+        "provider": "cpu",
+        "segmentation_threads": 2,
+        "embedding_threads": 2,
+        "threshold": 0.7,
+        "num_clusters": -1,
+        "min_duration_on": 0.3,
+        "min_duration_off": 0.5
+      },
+      "duration_secs": 120.0,
+      "input_sha256": "3931cc05fbc9821a18dbb462fcf5abee83f59fa8c5271d1c213f56bac48927a8",
+      "embedding_sha256": "1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b",
+      "segmentation_sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "native_dll_sha256": "5616605dc07ffbcf1cd6a001c2c76e826b9e1710e0fe17dfc3412de3a28df6a5",
+      "infer_wall_secs": 32.72336120001273,
+      "infer_cpu_secs": 64.75,
+      "speaker_count": 9,
+      "turn_count": 21,
+      "scoring": {
+        "method": "exact interval integration with optimal global one-to-one Hungarian speaker mapping",
+        "collar_seconds": 0,
+        "include_overlap": true,
+        "evaluation_start_secs": 0,
+        "evaluation_end_secs": 120.0,
+        "silence_included_for_false_alarm": true
+      },
+      "metrics": {
+        "reference_speakers": 4,
+        "der_percent": 24.8578778801839,
+        "miss_seconds": 7.927276008501664,
+        "false_alarm_seconds": 9.036666946411145,
+        "confusion_seconds": 12.48021339416502,
+        "total_reference_speaker_seconds": 118.45
+      }
+    }
+  ],
+  "production_helper_verification": {
+    "engine_version": "1.13.8",
+    "settings": {
+      "provider": "cpu",
+      "num_threads": 2,
+      "clustering_threshold": 0.7,
+      "min_duration_on": 0.3,
+      "min_duration_off": 0.5
+    },
+    "short_fixture_turns_equal_harness": true,
+    "silence": "passed",
+    "invalid_protocol": "passed",
+    "cancel_and_reap_ms": 8,
+    "measurements": [
+      {
+        "clip_index": 0,
+        "duration_secs": 30.0,
+        "wall_secs": 6.372756399970967,
+        "rtf": 0.21242521333236558,
+        "peak_helper_rss_bytes": 232493056,
+        "outcome": "done",
+        "speaker_count": 3
+      },
+      {
+        "clip_index": 1,
+        "duration_secs": 261.9306875,
+        "wall_secs": 82.73239140002988,
+        "rtf": 0.31585604645896975,
+        "peak_helper_rss_bytes": 347901952,
+        "outcome": "done",
+        "speaker_count": 8
+      }
+    ],
+    "clip_index_0": "public sample 30 seconds",
+    "clip_index_1": "user podcast microphone; reported 3 real speakers; no annotated intervals",
+    "build": "Integrated Tauri CPU/debug exit 0 including startup smoke; no release signing"
+  }
+}

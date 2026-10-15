@@ -201,6 +201,7 @@ fn code(reason: &str) -> &str {
         | "process_output_limit"
         | "decode_failed"
         | "stale_transcript"
+        | "stale_config"
         | "stale_audio"
         | "interrupted"
         | "database_error"
@@ -632,6 +633,44 @@ mod tests {
         .await
         .is_err());
         assert_eq!(queue(&pool, false).await.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn outdated_configuration_stops_and_requeues_as_new_generation() {
+        let pool = fixture().await;
+        let original = queue(&pool, false).await;
+        complete(&pool, &original).await;
+        let outdated = queue(&pool, true).await;
+        assert!(claim(&pool, "u", &outdated.id).await.unwrap());
+        assert!(skip(&pool, "u", &outdated.id, "stale_config")
+            .await
+            .unwrap());
+        let skipped = status(&pool, "u", "m").await.unwrap().unwrap();
+        assert_eq!(skipped.status, "skipped");
+        assert_eq!(skipped.error_code.as_deref(), Some("stale_config"));
+        assert!(next_pending(&pool, "u").await.unwrap().is_none());
+        assert_eq!(
+            get_result(&pool, "u", "m").await.unwrap().unwrap().id,
+            original.id
+        );
+        let input = load_input(&pool, "u", "m").await.unwrap();
+        let replacement = enqueue(
+            &pool,
+            EnqueueRequest {
+                user_id: "u",
+                meeting_id: "m",
+                channels: &outdated.channels,
+                audio_fingerprint: &outdated.audio_fingerprint,
+                transcript_fingerprint: &input.transcript_fingerprint,
+                config_fingerprint: "updated-config",
+                reprocess: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(replacement.id, outdated.id);
+        assert_eq!(replacement.generation, outdated.generation + 1);
+        assert_eq!(replacement.config_fingerprint, "updated-config");
     }
 
     #[tokio::test]

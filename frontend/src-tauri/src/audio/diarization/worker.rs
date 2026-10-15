@@ -285,6 +285,7 @@ async fn process_next<R: Runtime>(
                 | "channel_mapping_unavailable"
                 | "stale_audio"
                 | "stale_transcript"
+                | "stale_config"
                 | "models_missing_or_corrupt"
                 | "helper_unavailable" => {
                     let _ = repository::skip(
@@ -346,6 +347,9 @@ async fn execute<R: Runtime>(
     job: &Job,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    // Pending/crash-recovered jobs retain their enqueue-time provenance. Do not
+    // run a new helper/configuration and publish it under the previous hash.
+    models::require_current_config(&job.config_fingerprint)?;
     let started = Instant::now();
     let input = tokio::select! {
         biased;

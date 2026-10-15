@@ -5,9 +5,16 @@ network client, downloads, audio decoder, account state, or persistence. Maity
 owns these concerns and kills/reaps the helper for cancellation and preemption.
 
 The isolated Cargo workspace uses a minimal C ABI adapter to **sherpa-onnx
-1.12.15**, dynamically loading the adjacent, hash-pinned native DLL. Native
-ONNX Runtime **1.17.1** stays in this process and private directory, independent
+1.13.8**, dynamically loading the adjacent, hash-pinned native DLL. Native
+ONNX Runtime **1.28.2** stays in this process and private directory, independent
 of Maity's `ort`. Cargo.lock pins the Rust dependency graph.
+
+The official Windows x64 MD Release no-TTS archive is pinned in `native-lock.json`.
+Version 1.13.8 includes the upstream TopkIndex bounds correction
+([PR #3628](https://github.com/k2-fsa/sherpa-onnx/pull/3628)). The adapter uses
+the archive's new 80-byte configuration and 16-byte segment ABI, explicitly
+keeps the window shift at 0.1, and disables confidence computation. Model
+thread counts follow the validated request settings.
 
 ## Build and packaging
 
@@ -43,8 +50,8 @@ Write one JSON object to stdin, then close stdin. Maximum request size: 16 KiB.
   "model_dir": "C:\\private-models\\sherpa-pyannote3-eres2net-v1",
   "settings": {
     "provider": "cpu",
-    "num_threads": 1,
-    "clustering_threshold": 0.5,
+    "num_threads": 2,
+    "clustering_threshold": 0.7,
     "min_duration_on": 0.3,
     "min_duration_off": 0.5
   }
@@ -56,8 +63,15 @@ model hashes before invocation. Audio must be mono 16 kHz PCM16 or float32,
 nonempty, finite, within [-1, 1], and no longer than 90 minutes. The original
 timeline includes silence. `channel` is `microphone` or `system`; generation is
 a positive integer. Unknown fields, versions, packs, or settings are rejected.
-Sherpa's pinned C++ implementation fixes the window shift to 0.1 of its window
-size; it is not configurable through this C API. Clustering count is automatic.
+The helper fixes the window shift to 0.1 of its window size. Clustering count
+is automatic.
+
+The current CPU settings use two threads and threshold 0.7, selected against
+annotated fixtures and checked on a reserved interval. See
+[`tuning-measurement.json`](tuning-measurement.json) and
+[`docs/DIARIZACION_LOCAL.md`](../docs/DIARIZACION_LOCAL.md) for errors, provenance
+and limitations. The weights are unchanged; Spanish quality remains to be
+validated with annotated recordings.
 
 Success exits 0 and writes one JSON object containing `protocol_version`,
 `job_id`, `generation`, `model_pack_id`, `channel`, `engine_version`,
@@ -69,7 +83,8 @@ Terminate the process to cancel: do not wait for an inference callback.
 
 ## Verification recorded 2026-10-14
 
-Actual Windows x64 smoke on AMD Ryzen 5 5600H, one thread per model:
+Historical 1.12.15 Windows x64 smoke on AMD Ryzen 5 5600H, one thread per model
+(these measurements do not describe the updated 1.13.8 runtime):
 
 - English upstream 16-second fixture: four turns, two speakers, 2.981 seconds
   total helper wall time (RTF 0.186), fresh model load.

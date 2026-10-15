@@ -26,8 +26,10 @@ las filas originales. Los nombres y resultados no se sincronizan con la nube.
 
 ## Ejecución y persistencia
 
-- `diarization-helper/`: ejecutable Rust aislado, C API de sherpa-onnx 1.12.15,
-  ONNX Runtime privado y CPU con un hilo. No requiere Python en la aplicación.
+- `diarization-helper/`: ejecutable Rust aislado, C API de sherpa-onnx 1.13.8,
+  ONNX Runtime 1.28.2 privado y CPU con dos hilos. No requiere Python en la aplicación.
+- Agrupación automática con umbral 0,7. El manifiesto es la fuente de parámetros
+  para la app y el helper; los resultados registran su configuración y motor.
 - `frontend/src-tauri/src/audio/diarization/`: descarga verificada, scheduler,
   subprocessos, alineación temporal, comandos autenticados y repositorio SQLite.
 - Modelos de segmentación pyannote 3.0 y embeddings ERes2Net, fijados por revisión,
@@ -105,8 +107,9 @@ de tiempo con umbral 0,8 al umbral: la agrupación final solo tarda milisegundos
 Solicitar tres grupos no demostró una separación correcta: con ERes2Net uno
 solo contenía 0,42 s de voz; con TitaNet quedaron dos grupos y uno contenía
 también solo 0,42 s. No se adopta TitaNet por velocidad ni se considera resuelta
-la calidad por obtener el número esperado. Los valores de producción siguen
-siendo ERes2Net, un hilo y agrupación automática con umbral 0,5.
+la calidad por obtener el número esperado. Estas primeras pruebas conservaron
+ERes2Net, un hilo y agrupación automática con umbral 0,5; el ajuste posterior
+se documenta más abajo.
 
 Siguiente validación: seis intervenciones de aproximadamente 20 s en orden
 A → B → C → A → B → C, con tres voces distintas, sin música ni solapamientos,
@@ -146,10 +149,10 @@ Scorer local `target/diarization-tuning/score_rttm.py`: 10 fixtures aprobados
 
 | Audio | Hilos | Agrupación | Inferencia | Grupos / reales | DER |
 | --- | ---: | --- | ---: | ---: | ---: |
-| Muestra 30 s | 1 | Auto 0,5 (actual) | 13,37 s | 4 / 2 | 22,07% |
+| Muestra 30 s | 1 | Auto 0,5 (anterior) | 13,37 s | 4 / 2 | 22,07% |
 | Muestra 30 s | 2 | Auto 0,5 | 4,61 s | 4 / 2 | 22,07% |
 | Muestra 30 s | 2 | Número solicitado: 2 | 4,90 s | 2 / 2 | 48,88% |
-| AMI 120 s | 1 | Auto 0,5 (actual) | 48,36 s | 10 / 4 | 29,62% |
+| AMI 120 s | 1 | Auto 0,5 (anterior) | 48,36 s | 10 / 4 | 29,62% |
 | AMI 120 s | 2 | Auto 0,8 | 38,95 s | 8 / 4 | 17,86% |
 | AMI 120 s | 2 | Número solicitado: 4 | 40,73 s | 4 / 4 | 13,16% |
 
@@ -168,8 +171,7 @@ un defecto de límites en `TopkIndex` cuando la segmentación pide más hablante
 simultáneos que grupos disponibles, corregido upstream en
 [PR #3628](https://github.com/k2-fsa/sherpa-onnx/pull/3628). Es una explicación
 compatible con el fallo, aún sin pila nativa que pruebe la causa exacta local.
-Antes de adoptar nuevos umbrales, actualizar o parchear el runtime y repetir
-estas muestras, verificando ABI, hashes, empaquetado y cancelación.
+La actualización y repetición de estas muestras se documenta a continuación.
 
 Archivos y reportes locales: `target/diarization-tuning/` (ignorados por Git).
 Huellas SHA-256 para reproducir los datos descargados:
@@ -186,8 +188,57 @@ CALLHOME español, MOSLA español y RTVE quedaron como candidatos: sus fuentes
 oficiales requieren acceso o solicitud de licencia. No se descargaron esos
 corpus ni se usaron etiquetas automáticas como referencia humana.
 
-Verificación local: 634 pruebas del frontend, 25 pruebas Rust de diarización
-dentro de la aplicación y 3 pruebas del helper aprobadas. El build integrado de
+### Ajuste aplicado: motor 1.13.8, dos hilos y umbral 0,7
+
+Se mantiene el pack de pesos ERes2Net instalado. Sherpa 1.13.8 incorpora la
+corrección de `TopkIndex`; el adaptador usa su nueva ABI (configuración de
+80 bytes y segmentos de 16 bytes), ventana 0,1 y confianza desactivada.
+El runtime privado es ONNX Runtime 1.28.2. Los hashes de archivos y avisos de
+licencia están actualizados. DXGI se permite únicamente para ese DLL privado
+verificado: la política de imports de Maity y la validación de CRT se conservan.
+
+Comparación con el mismo motor 1.13.8 y dos hilos, DER con la metodología anterior:
+
+| Audio | Auto 0,5 | Auto 0,7 elegido | Grupos antes → después / reales |
+| --- | ---: | ---: | ---: |
+| Muestra 30 s (ajuste) | 22,07% | 13,58% | 4 → 3 / 2 |
+| AMI ES2005a 0–120 s (ajuste) | 29,62% | 21,94% | 10 → 8 / 4 |
+| AMI ES2005a 120–240 s (validación reservada) | 45,33% | 24,86% | 12 → 9 / 4 |
+
+La ventana reservada se eligió antes de medirla, pero pertenece a la misma
+reunión y las mismas voces: no demuestra generalización a otras reuniones o
+al español. Sigue habiendo fragmentación excesiva. No se fuerza el número de
+hablantes ni se eliminan grupos cortos para aparentar el conteo esperado.
+El umbral 0,6 mejoró la muestra corta, pero apenas AMI (29,31%); 0,8 fusionó
+la muestra en una voz (52,16% de DER), aunque ya terminó sin fallo nativo.
+El control con un único grupo y sin callback también terminó correctamente.
+
+WeSpeaker ResNet34 se evaluó solo a umbrales no calibrados 0,5 y 0,7: ambos
+fusionaron la muestra corta (52,16%). No se cambia de embedding por esos datos;
+no son una evaluación completa del modelo alternativo. Los resultados de las
+12 ejecuciones, parámetros, hashes y limitaciones quedan en
+[`tuning-measurement.json`](../diarization-helper/tuning-measurement.json).
+Los tiempos son exploratorios, con carga de fondo no controlada; no se atribuye
+al umbral una mejora de velocidad.
+
+La app envía los parámetros del manifiesto y el helper usa sus hilos validados.
+El marcador de instalación ahora identifica los pesos, separado de la
+configuración de inferencia; los modelos existentes se reconocen tras verificar
+sus hashes, sin descargarlos de nuevo. Los trabajos de una versión anterior se
+detienen con `stale_config`: un reintento explícito crea otra generación y el
+resultado previo se conserva hasta completar el nuevo.
+
+Comprobación con el helper final empaquetado, después del build: la muestra
+de 30 s terminó en 6,37 s y sus turnos coinciden exactamente con el harness.
+Silencio y rechazo de protocolo pasaron; cancelación y recolección del proceso
+en 8 ms. El podcast original de 261,93 s terminó en 82,73 s (RTF 0,316, RSS
+máximo del helper 332 MiB), con 8 grupos frente a los 17 anteriores. Sigue por
+encima de las tres personas reportadas; sin anotaciones no se calcula DER ni
+se considera resuelta esa grabación. Son mediciones únicas, no controladas
+por temperatura o caché. La copia WAV temporal del podcast se eliminó.
+
+Verificación local: 646 pruebas del frontend, 31 pruebas Rust de diarización
+dentro de la aplicación y 5 pruebas del helper aprobadas. El build integrado de
 Tauri en modo CPU/debug generó MSI/NSIS y pasó los controles de dependencias,
 presupuesto de bundles y arranque. Es un build de desarrollo sin firma de release.
 Comandos para reproducir desde la raíz:
