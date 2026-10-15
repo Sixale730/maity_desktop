@@ -1,0 +1,274 @@
+{
+  "date": "2026-10-15",
+  "engine_version": "1.13.8",
+  "onnxruntime_version": "1.28.2",
+  "settings": {
+    "provider": "cpu",
+    "num_threads": 2,
+    "clustering_threshold": 0.7,
+    "min_duration_on": 0.3,
+    "min_duration_off": 0.5
+  },
+  "helper": "target/debug/diarization/diarization-helper.exe (staged release helper, same as final-helper-report)",
+  "machine": "Windows x64, Ryzen 5 5600H, 16 GiB RAM; 3.2-4.4 GiB available before each run (other apps open)",
+  "question": "Does a 60/90 min single-channel job fit time budget and 8 GiB machines?",
+  "fixtures": {
+    "construction": "AMI ES2005a+b+c+d Mix-Headset concatenated (same four speakers), mono 16 kHz PCM16, cut at 3600 s and 5400 s; RTTMs offset and clipped",
+    "sources": "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/ES2005{a,b,c,d}/audio/ ; https://github.com/pyannote/AMI-diarization-setup only_words/rttms/train/",
+    "sha256": {
+      "long60.wav": "e36252c75698cde052fefa89820bf66079a7aa2ec0906244633eb329eaac4a59",
+      "long90.wav": "b8180eac1525dc5f35f5923ec79ba57099257e134a0c2351969a3ac6d4e96940",
+      "ES2005b.Mix-Headset.wav": "c96d83f955852773353861c880f0898d95d916d22e1caf4dd9df2ac572f1a281",
+      "ES2005c.Mix-Headset.wav": "f70fc24dcd7fa67a5a5aabedc546af5bfc0d2df34632eb3266abf26c98cdae26",
+      "ES2005d.Mix-Headset.wav": "6a3d4dae9540e7f4847c33124dbfc51ad3916bb5dfae9ee3cde9c280e717a4da",
+      "ES2005b.rttm": "d5d5b144a53a6962810e61423426d105b60a08de4709a1719156df63d56ccdcb",
+      "ES2005c.rttm": "52149735bc3a2cf89ee23c8673f0b8e5d9f7add713e5a64fdf0b9d2e10743c63",
+      "ES2005d.rttm": "299240b51621d83c56a190fc251cb4dc2fd973e3fed37b52db1555ad300371e7",
+      "../ES2005a.Mix-Headset.wav": "ac33e7b18ae72931e65dc279af4b129370ad62ca6ed64299b9e35f356e3f8ed8",
+      "../ES2005a.rttm": "ad3a2bab96682d204bb249a5f333c234ff6e6a681b4a2b43cba147455a9a8643"
+    }
+  },
+  "method": "Packaged helper invoked with the production request (channel system, model-pack settings). Working set and private commit sampled each second plus OS peak counters; GlobalMemoryStatusEx available memory. 90 min run under a Job Object per-process commit cap of 4096 MiB to avoid paging the developer machine.",
+  "runs": [
+    {
+      "wav": "long60.wav",
+      "cap_mib": null,
+      "exit_code": 0,
+      "wall_secs": 1005.29,
+      "cpu_secs": 1989.62,
+      "rtf": 0.279,
+      "duration_secs": 3600.0,
+      "peak_ws_mib": 2873.3,
+      "peak_private_mib": 2966.4,
+      "avail_before_mib": 4359,
+      "min_avail_during_mib": 494,
+      "speaker_count": 130,
+      "turn_count": 600,
+      "der_percent": 51.29,
+      "miss_seconds": 296.8,
+      "false_alarm_seconds": 194.5,
+      "confusion_seconds": 1250.1,
+      "reference_speakers": 4,
+      "memory_curve": [
+        {
+          "t": 0.01,
+          "ws_mib": 2.2,
+          "private_mib": 0.4,
+          "avail_mib": 4358
+        },
+        {
+          "t": 83.84,
+          "ws_mib": 356.2,
+          "private_mib": 391.4,
+          "avail_mib": 3945
+        },
+        {
+          "t": 167.73,
+          "ws_mib": 569.8,
+          "private_mib": 675.4,
+          "avail_mib": 3788
+        },
+        {
+          "t": 251.61,
+          "ws_mib": 578.7,
+          "private_mib": 676.0,
+          "avail_mib": 3400
+        },
+        {
+          "t": 335.49,
+          "ws_mib": 581.3,
+          "private_mib": 676.0,
+          "avail_mib": 3542
+        },
+        {
+          "t": 419.38,
+          "ws_mib": 584.2,
+          "private_mib": 676.7,
+          "avail_mib": 3537
+        },
+        {
+          "t": 503.24,
+          "ws_mib": 586.4,
+          "private_mib": 678.2,
+          "avail_mib": 3094
+        },
+        {
+          "t": 587.17,
+          "ws_mib": 587.6,
+          "private_mib": 678.2,
+          "avail_mib": 3275
+        },
+        {
+          "t": 671.07,
+          "ws_mib": 588.6,
+          "private_mib": 678.2,
+          "avail_mib": 3159
+        },
+        {
+          "t": 754.93,
+          "ws_mib": 589.8,
+          "private_mib": 678.2,
+          "avail_mib": 3225
+        },
+        {
+          "t": 838.69,
+          "ws_mib": 590.6,
+          "private_mib": 678.2,
+          "avail_mib": 2990
+        },
+        {
+          "t": 922.27,
+          "ws_mib": 591.6,
+          "private_mib": 678.2,
+          "avail_mib": 3158
+        },
+        {
+          "t": 1003.0,
+          "ws_mib": 592.3,
+          "private_mib": 678.2,
+          "avail_mib": 2698
+        },
+        {
+          "t": 1004.01,
+          "ws_mib": 789.3,
+          "private_mib": 876.4,
+          "avail_mib": 2517
+        },
+        {
+          "t": 1005.02,
+          "ws_mib": 2873.3,
+          "private_mib": 2966.3,
+          "avail_mib": 494
+        }
+      ]
+    },
+    {
+      "wav": "long90.wav",
+      "cap_mib": 4096,
+      "exit_code": 3221226505,
+      "wall_secs": 1501.91,
+      "cpu_secs": 2979.61,
+      "rtf": null,
+      "duration_secs": null,
+      "peak_ws_mib": 3847.8,
+      "peak_private_mib": 4095.6,
+      "avail_before_mib": 3229,
+      "min_avail_during_mib": 658,
+      "speaker_count": null,
+      "turn_count": null,
+      "memory_curve": [
+        {
+          "t": 0.01,
+          "ws_mib": 2.3,
+          "private_mib": 0.4,
+          "avail_mib": 3229
+        },
+        {
+          "t": 124.07,
+          "ws_mib": 484.9,
+          "private_mib": 666.7,
+          "avail_mib": 2924
+        },
+        {
+          "t": 248.31,
+          "ws_mib": 694.2,
+          "private_mib": 948.6,
+          "avail_mib": 2673
+        },
+        {
+          "t": 372.57,
+          "ws_mib": 703.1,
+          "private_mib": 951.4,
+          "avail_mib": 2632
+        },
+        {
+          "t": 496.86,
+          "ws_mib": 707.2,
+          "private_mib": 952.9,
+          "avail_mib": 2792
+        },
+        {
+          "t": 621.14,
+          "ws_mib": 708.3,
+          "private_mib": 953.7,
+          "avail_mib": 1580
+        },
+        {
+          "t": 745.47,
+          "ws_mib": 709.4,
+          "private_mib": 953.7,
+          "avail_mib": 1456
+        },
+        {
+          "t": 869.81,
+          "ws_mib": 711.1,
+          "private_mib": 953.7,
+          "avail_mib": 3779
+        },
+        {
+          "t": 994.0,
+          "ws_mib": 712.6,
+          "private_mib": 954.6,
+          "avail_mib": 5322
+        },
+        {
+          "t": 1118.33,
+          "ws_mib": 714.1,
+          "private_mib": 954.6,
+          "avail_mib": 5319
+        },
+        {
+          "t": 1242.57,
+          "ws_mib": 716.6,
+          "private_mib": 955.3,
+          "avail_mib": 4994
+        },
+        {
+          "t": 1366.84,
+          "ws_mib": 718.4,
+          "private_mib": 955.3,
+          "avail_mib": 4947
+        },
+        {
+          "t": 1491.13,
+          "ws_mib": 720.2,
+          "private_mib": 955.3,
+          "avail_mib": 5079
+        },
+        {
+          "t": 1499.22,
+          "ws_mib": 962.3,
+          "private_mib": 1197.9,
+          "avail_mib": 4801
+        },
+        {
+          "t": 1500.23,
+          "ws_mib": 962.3,
+          "private_mib": 1197.9,
+          "avail_mib": 4799
+        },
+        {
+          "t": 1501.24,
+          "ws_mib": 2296.1,
+          "private_mib": 2537.2,
+          "avail_mib": 3467
+        }
+      ]
+    }
+  ],
+  "findings": [
+    "Memory is flat during segmentation/embeddings (~590 MiB WS at 60 min, ~720 MiB at 90 min) and spikes only in the final clustering seconds.",
+    "60 min: peak 2873 MiB WS / 2966 MiB private; system available memory fell from 4359 to 494 MiB.",
+    "90 min: allocation exceeded 4096 MiB at clustering after 1500 s of work; native fast-fail exit 0xC0000409, no error_code on stderr.",
+    "Clustering spike grows roughly with the square of duration; a 90 min job needs more than 4 GiB and does not fit an 8 GiB machine with other apps open.",
+    "Quality degrades with length: 60 min gave 130 clusters for 4 real speakers, DER 51.29% (vs 21.94% on 0-120 s of the same meeting).",
+    "RTF ~0.28 per channel on this CPU: a 'both' job uses ~56% of the max(duration,120 s) job budget here; a CPU about 1.8x slower would hit watchdog_timeout.",
+    "App: helper OOM maps to helper_failed, retried up to 3 times; memory_gate checks only ~1.5 GiB available before loading, independent of duration."
+  ],
+  "limitations": [
+    "Single execution per length; background load uncontrolled.",
+    "Same four speakers across the concatenation; English meeting audio.",
+    "No uncapped 90 min run: the exact peak above 4 GiB is not measured.",
+    "No 8 GiB machine measured directly; conclusion from helper commit vs typical free memory."
+  ]
+}

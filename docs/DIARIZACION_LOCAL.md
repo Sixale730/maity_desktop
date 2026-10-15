@@ -237,6 +237,45 @@ encima de las tres personas reportadas; sin anotaciones no se calcula DER ni
 se considera resuelta esa grabación. Son mediciones únicas, no controladas
 por temperatura o caché. La copia WAV temporal del podcast se eliminó.
 
+### Stress de 60 y 90 minutos (2026-10-15): no cabe en equipos de 8 GiB
+
+Fixture: las cuatro sesiones AMI ES2005a–d concatenadas (mismas cuatro voces,
+inglés), mono 16 kHz, cortadas a 3600 s y 5400 s con su RTTM desplazado.
+Helper empaquetado, petición de producción (un canal, parámetros del
+manifiesto), memoria muestreada cada segundo. La corrida de 90 min se hizo con
+un Job Object que limita el commit del proceso a 4096 MiB, para no paginar la
+máquina de desarrollo (había 3,2–4,4 GiB libres con otras apps abiertas).
+
+| Audio | Resultado | Tiempo (RTF) | Pico WS / privado | Libre mín. del sistema | Grupos / reales | DER |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 60 min | Termina | 1005 s (0,279) | 2873 / 2966 MiB | 494 MiB | 130 / 4 | 51,29% |
+| 90 min, tope 4 GiB | Cae en el clustering (`0xC0000409`) | 1502 s perdidos | 3848 / 4096 MiB (tope) | 658 MiB | — | — |
+
+- La memoria es plana durante segmentación y embeddings (~590 MiB a 60 min,
+  ~720 MiB a 90 min) y se dispara solo en los últimos segundos: el clustering
+  aglomerativo crece aproximadamente con el cuadrado de la duración. A 90 min
+  pide más de 4 GiB; no se midió el pico sin tope.
+- Un fallo de asignación en el helper no produce `error_code`: el proceso nativo
+  termina con fast-fail. La app lo registra como `helper_failed`, que se
+  reintenta hasta tres veces; `memory_gate` solo exige ~1,5 GiB libres antes de
+  cargar, sin considerar la duración. En un equipo de 8 GiB una grabación larga
+  puede consumir tres corridas de ~25 min que terminan en la misma caída.
+- La calidad empeora con la longitud: 130 grupos para 4 personas y 51,29% de
+  DER, contra 21,94% en los primeros 120 s de la misma reunión.
+- El tiempo sí cabe en esta CPU: dos canales a RTF 0,28 usan ~56% del
+  presupuesto `max(duración, 120 s)` del trabajo; una CPU ~1,8× más lenta
+  llegaría a `watchdog_timeout`.
+
+Conclusión: con el diseño actual (un helper por canal sobre la grabación
+completa) la diarización no es apta para grabaciones largas ni para equipos
+de 8 GiB. Hace falta limitar la duración por invocación (ventanas con
+vinculación de hablantes entre ventanas) o un límite de duración explícito con
+motivo no reintentable antes de habilitarla de forma general.
+
+Una corrida por longitud, con carga de fondo no controlada. Mediciones,
+curvas de memoria y hashes: [`stress-measurement.json`](../diarization-helper/stress-measurement.json).
+Scripts y audio en `target/diarization-tuning/long/` (ignorados por Git).
+
 Verificación local: 646 pruebas del frontend, 31 pruebas Rust de diarización
 dentro de la aplicación y 5 pruebas del helper aprobadas. El build integrado de
 Tauri en modo CPU/debug generó MSI/NSIS y pasó los controles de dependencias,
@@ -252,9 +291,10 @@ pnpm.cmd run tauri:build:debug
 ```
 
 **Pendiente antes de validar un lanzamiento general:** corpus anotado de español
-(20 clips / 60 minutos), DER, precisión y cobertura de atribución, stress de
-60/90 minutos, memoria total en equipos de 8 GiB y prueba de instalación limpia
-NSIS/MSIX. El smoke corto no demuestra esos objetivos. La calidad del embedding
+(20 clips / 60 minutos), DER, precisión y cobertura de atribución, corregir
+la memoria y la fragmentación en grabaciones largas (el stress de 60/90 minutos
+falló, ver arriba), memoria total en equipos de 8 GiB y prueba de instalación
+limpia NSIS/MSIX. El smoke corto no demuestra esos objetivos. La calidad del embedding
 entrenado en chino para conversaciones en español requiere esa evaluación.
 
 Los pesos no se distribuyen con el instalador; se descargan una vez y la
