@@ -57,7 +57,7 @@ if (Test-Path $logFile) {
 # guard drops → log buffer flushes). Then -Force as a last resort. If we
 # Force-kill immediately, the non-blocking tracing channel never flushes and
 # we get zero log output.
-$proc = Start-Process $exe -PassThru
+$proc = Start-Process $exe -PassThru -WindowStyle Hidden
 Write-Host "   Launched PID $($proc.Id), waiting 12s for startup + DB init..."
 Start-Sleep -Seconds 12
 

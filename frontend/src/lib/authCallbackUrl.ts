@@ -4,8 +4,6 @@
  *   maity://auth/callback?code=…                       ← OAuth social, flujo PKCE (el actual:
  *                                                        `flowType: 'pkce'` en lib/supabase.ts)
  *   maity://auth/callback?error=…&error_description=…  ← el provider rechazó / el usuario canceló
- *   maity://auth/callback#access_token=…&refresh_token=… ← flujo implícito (legacy) y la rama de
- *                                                        Rust `get_pending_auth_tokens`
  *   maity://auth/confirm?token_hash=…&type=signup      ← verificación de email
  *
  * Viven fuera de AuthContext porque ahí no son testeables como unidad. No usan `new URL()`:
@@ -17,37 +15,21 @@ export function extractQueryParams(url: string): URLSearchParams {
   const queryIndex = url.indexOf('?')
   if (queryIndex === -1) return new URLSearchParams()
   const hashIndex = url.indexOf('#')
+  if (hashIndex !== -1 && hashIndex < queryIndex) return new URLSearchParams()
   const end = hashIndex > queryIndex ? hashIndex : url.length
   return new URLSearchParams(url.substring(queryIndex + 1, end))
 }
 
-/**
- * `access_token` + `refresh_token` del fragment (flujo implícito).
- * Devuelve `null` si falta cualquiera de los dos.
- */
-export function extractTokensFromUrl(url: string): { accessToken: string; refreshToken: string } | null {
-  try {
-    const hashIndex = url.indexOf('#')
-    if (hashIndex === -1) return null
-
-    const params = new URLSearchParams(url.substring(hashIndex + 1))
-    const accessToken = params.get('access_token')
-    const refreshToken = params.get('refresh_token')
-
-    if (accessToken && refreshToken) {
-      return { accessToken, refreshToken }
-    }
-    return null
-  } catch {
-    return null
-  }
+/** Match the exact route before dispatching OAuth or email confirmation. */
+export function isAuthDeepLink(url: string): boolean {
+  return /^maity:\/\/auth\/(?:callback|confirm)(?:[?#]|$)/.test(url)
 }
 
 /** `code` PKCE del query (`maity://auth/callback?code=…`). `null` si no viene o está vacío. */
 export function extractAuthCode(url: string): string | null {
   try {
-    const code = extractQueryParams(url).get('code')
-    return code ? code : null
+    const codes = extractQueryParams(url).getAll('code')
+    return codes.length === 1 && codes[0].trim() ? codes[0] : null
   } catch {
     return null
   }

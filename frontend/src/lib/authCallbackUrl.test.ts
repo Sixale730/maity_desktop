@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   extractQueryParams,
-  extractTokensFromUrl,
+  isAuthDeepLink,
   extractAuthCode,
   extractAuthError,
 } from './authCallbackUrl'
@@ -32,24 +32,33 @@ describe('extractAuthCode (PKCE — el flujo actual)', () => {
   it('null sin code o con code vacío', () => {
     expect(extractAuthCode('maity://auth/callback')).toBeNull()
     expect(extractAuthCode('maity://auth/callback?code=')).toBeNull()
+    expect(extractAuthCode('maity://auth/callback?code=%20')).toBeNull()
+    expect(extractAuthCode('maity://auth/callback?code=a&code=b')).toBeNull()
     expect(extractAuthCode('maity://auth/callback#access_token=t&refresh_token=r')).toBeNull()
     expect(extractAuthCode('maity://auth/callback#code=abc')).toBeNull()
   })
 })
 
-describe('extractTokensFromUrl (flujo implícito)', () => {
-  it('extrae el par del fragment', () => {
-    expect(extractTokensFromUrl('maity://auth/callback#access_token=t&refresh_token=r&expires_in=3600')).toEqual({
-      accessToken: 't',
-      refreshToken: 'r',
-    })
+describe('isAuthDeepLink', () => {
+  it.each([
+    'maity://auth/callback?code=a',
+    'maity://auth/callback#error=denied',
+    'maity://auth/confirm?token_hash=a&type=signup',
+  ])('accepts the exact auth route: %s', (url) => {
+    expect(isAuthDeepLink(url)).toBe(true)
   })
 
-  it('null si falta uno de los dos o no hay fragment', () => {
-    expect(extractTokensFromUrl('maity://auth/callback#access_token=t')).toBeNull()
-    expect(extractTokensFromUrl('maity://auth/callback#refresh_token=r')).toBeNull()
-    expect(extractTokensFromUrl('maity://auth/callback?access_token=t&refresh_token=r')).toBeNull()
-    expect(extractTokensFromUrl('maity://auth/callback')).toBeNull()
+  it.each([
+    'https://auth/callback?code=a', 'maity://evil/auth/callback',
+    'maity://auth/callback-extra?code=a', 'maity://auth/confirm-extra?token_hash=a',
+    'maity://auth/callback/extra', 'maity://auth@evil/callback',
+    'maity://auth:123/callback', 'maity://auth/callback%3fcode=a',
+  ])('rejects a different route: %s', (url) => {
+    expect(isAuthDeepLink(url)).toBe(false)
+  })
+
+  it('never interprets a query inside a fragment as a PKCE code', () => {
+    expect(extractAuthCode('maity://auth/callback#access_token=x?code=foreign')).toBeNull()
   })
 })
 

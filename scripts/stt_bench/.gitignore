@@ -1,0 +1,11 @@
+# Audio, modelos y entornos del banco de pruebas de STT: nunca entran a git.
+data/
+models/
+venv/
+.venv/
+__pycache__/
+*.wav
+*.mp4
+*.flac
+*.npz
+*.onnx

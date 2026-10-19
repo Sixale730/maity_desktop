@@ -30,7 +30,7 @@ Reglas:
 - **El callback de `onAuthStateChange` es síncrono y no hace `await` de nada de supabase-js.** El trabajo que necesita la librería se difiere con `setTimeout(() => { void fn() }, 0)` (corre cuando auth-js ya soltó el lock). Guard: regla `no-restricted-syntax` en `frontend/.eslintrc.json` (`CallExpression[callee.property.name='onAuthStateChange'] AwaitExpression`), que corre dentro de `next build`.
 - **`fetchRow()` va acotado con `withTimeout` (30 s).** Si alguien reintroduce el `await`, el cuelgue infinito se vuelve `fetchOrCreateMaityUser exception` a los 30 s, el callback termina y auth-js suelta el lock (la sesión ya quedó guardada antes del notify). No quitarlo "porque ya no hace falta".
 - **Reproducir en 2 s, sin esperar una hora:** DevTools → `await window.__pollDebug.forceTokenRefresh()` (`supabase.auth.refreshSession()`, mismo camino que el refresh horario). Con el bug la promesa nunca resuelve; con el fix resuelve y el log muestra `fetchOrCreateMaityUser start` → `ok`.
-- Los demás `await fetchOrCreateMaityUser(...)` (`exchangePkceCode`, `processAuthTokens`, `handleDeepLinkCallback`) corren FUERA del callback, después de que `exchangeCodeForSession`/`setSession` resolvieron → no aplican.
+- Los demás `await fetchOrCreateMaityUser(...)` (`exchangePkceCode`, `handleDeepLinkCallback`) corren FUERA del callback, después de que `exchangeCodeForSession`/`setSession` resolvieron → no aplican.
 
 ## Todo logout pasa por AuthContext.signOut (sep-2026, #83)
 
@@ -134,7 +134,7 @@ Camino: `ConversationDetail.tsx` → `retryAnalysisCloud` (`conversations.servic
 
 El signup con email/password (`signUpWithEmail`, `AuthContext.tsx`) manda `emailRedirectTo: 'https://www.maity.cloud/auth/confirm'`. El correo (armado por el Send Email Hook del repo web) trae un link a esa página con `?token_hash=...&type=signup` — **sin pasar por `/auth/v1/verify` de GoTrue** (issues web Sixale730/maity#135/#136). La página intenta abrir `maity://auth/confirm?token_hash=...&type=signup`:
 
-- **Con app instalada**: el deep link llega a `handleDeepLinkCallback` (`AuthContext.tsx`), que hace `supabase.auth.verifyOtp({ token_hash, type: 'signup' })` → confirma la cuenta Y deja la sesión en el desktop. Cold start cubierto con `getCurrent()` del plugin deep-link al montar (single-instance solo reenvía a instancias ya vivas). El canal Store requiere el protocolo declarado en `frontend/Package.appxmanifest` (`<uap:Protocol Name="maity"/>` — bajo MSIX el `register()` en runtime queda virtualizado y no crea la asociación). El mismo handler procesa el **fallback del OAuth social** `maity://auth/callback` (cuando `start_oauth_server` no pudo hacer `bind` — p. ej. sandbox de App Store, que exige `com.apple.security.network.server` en `entitlements-appstore.plist`, #76): acepta `?code=` (PKCE, canjeado con `exchangeCodeForSession` — aquí SÍ es canjeable porque el `code_verifier` vive en este webview) y `?error=`, además del fragment `#access_token` legacy. Parsers puros con tests en `lib/authCallbackUrl.ts`. En macOS `register("maity")` no se llama (devuelve "unsupported platform"; el esquema va por `CFBundleURLTypes`) — #78.
+- **Con app instalada**: el deep link llega a `handleDeepLinkCallback` (`AuthContext.tsx`), que hace `supabase.auth.verifyOtp({ token_hash, type: 'signup' })` → confirma la cuenta Y deja la sesión en el desktop. Cold start cubierto con `getCurrent()` del plugin deep-link al montar (single-instance solo reenvía a instancias ya vivas). El canal Store requiere el protocolo declarado en `frontend/Package.appxmanifest` (`<uap:Protocol Name="maity"/>` — bajo MSIX el `register()` en runtime queda virtualizado y no crea la asociación). El mismo handler procesa el **fallback del OAuth social** `maity://auth/callback` (cuando `start_oauth_server` no pudo hacer `bind` — p. ej. sandbox de App Store, que exige `com.apple.security.network.server` en `entitlements-appstore.plist`, #76): acepta `?code=` (PKCE, canjeado con `exchangeCodeForSession` — aquí SÍ es canjeable porque el `code_verifier` vive en este webview) y `?error=`. Los tokens del fragment legacy se rechazan; reiniciar el login desde Maity. Parsers puros con tests en `lib/authCallbackUrl.ts`. En macOS `register("maity")` no se llama (devuelve "unsupported platform"; el esquema va por `CFBundleURLTypes`) — #78.
 - **Sin app (celular/otra PC)**: la página hace el `verifyOtp` en el navegador (fallback tras ~2.5 s sin blur) y muestra "cuenta verificada"; el desktop entra solo por el poll de `useAwaitEmailConfirmation.ts` (device-flow, issue #58).
 
 Reglas: NO cambiar `emailRedirectTo` a localhost/deep-link (el correo se abre "casi siempre en el celular"); el token es de un solo uso — si `verifyOtp` falla pero ya hay sesión (el poll o la web ganaron la carrera), se ignora en silencio. El flujo PKCE `?code=` NUNCA es canjeable fuera del webview que inició el signup (el `code_verifier` vive ahí) — no intentar `exchangeCodeForSession` en otra superficie.
@@ -173,3 +173,19 @@ La transcripcion en la nube usa Deepgram a traves de un Cloudflare Worker proxy.
 ## Sin edge functions de Supabase en este repo (ago-2026, #67)
 
 Existían `deepgram-token` y `deepseek-evaluate` en `supabase/functions/`; eran código muerto (cero call sites en desktop/web/móvil, cero tráfico en el gateway) y las versiones desplegadas —subidas por dashboard, divergentes del repo— devolvían la `DEEPGRAM_API_KEY` cruda a cualquier JWT válido. Se borraron del repo y del proyecto `nhlrtflkxoojvhbyocet` (vía Management API con el PAT del `.mcp.json`; el MCP no tiene delete ni secrets), junto con los secrets `DEEPGRAM_API_KEY`/`DEEPSEEK_API_KEY`; la rotación de keys (Deepgram en Worker + móvil, DeepSeek) es housekeeping operativo (runbook en el issue). **No recrear `supabase/` ni re-desplegarlas**: el token de Deepgram lo emite Vercel `GET /api/conversations?action=deepgram-token` (JWT de 5 min) y el Worker `maity-deepgram-proxy` es el único que conoce la key; el análisis va por Vercel `conversations-finalize` (`api/finalize.rs`). Una función Supabase nueva vive en el repo web, con gate server-side (`maity.fn_check_quota`/rol, nunca `users.status`). La regla `no-restricted-syntax` de `frontend/.eslintrc.json` bloquea `supabase.functions.invoke(` en `frontend/src`.
+
+
+### OAuth PKCE exclusivo (sep-2026)
+
+El callback externo solo entrega un código que el mismo webview canjea con su
+verificador PKCE. Se retiraron POST/OPTIONS /auth/tokens, el IPC de tokens pendientes
+y el evento auth-tokens-received. Las peticiones a esa ruta dan 404 y no consumen
+el callback legítimo. Un callback sin código válido da 400; el navegador no lee
+tokens del fragment. Los deep links aceptan solo las rutas exactas auth/callback
+y auth/confirm; el fragment nunca establece una sesión. No restaurar el flujo
+implícito como fallback: el fallback soportado es maity://auth/callback?code=.
+
+Se conservan verifyOtp para confirmación de correo y CLOUD_SESSION_REFRESHED para
+la rotación interna de tokens de Rust. No invalidar sesiones existentes ni borrar
+sus credenciales al actualizar. Los logs de entrada omiten URLs y argumentos
+completos para no persistir códigos, tokens o token_hash.

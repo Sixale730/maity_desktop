@@ -472,6 +472,13 @@ async fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
 }
 
 #[tauri::command]
+async fn snapshot_audio_devices() -> Result<Vec<AudioDevice>, String> {
+    audio::devices::snapshot_device_names()
+        .await
+        .map_err(|e| format!("Failed to snapshot audio devices: {}", e))
+}
+
+#[tauri::command]
 async fn trigger_microphone_permission() -> Result<bool, String> {
     trigger_audio_permission()
         .map_err(|e| format!("Failed to trigger microphone permission: {}", e))
@@ -721,10 +728,10 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // On Windows/Linux, deep-link URLs arrive as CLI args on a new instance.
             // The single-instance plugin (with deep-link feature) forwards them here.
-            log::info!("Single instance callback: argv={:?}", argv);
+            log::info!("Single instance callback received");
             // Forward deep-link URLs as a Tauri event so the frontend can handle them
             if let Some(url) = argv.iter().find(|arg| arg.starts_with("maity://")) {
-                log::info!("Deep link received via single-instance: {}", url);
+                log::info!("Deep link received via single-instance (URL omitted)");
                 let _ = app.emit(events::DEEP_LINK_RECEIVED, url.clone());
             }
             // Si una segunda instancia se lanzó por autostart (poco común — el usuario
@@ -1583,6 +1590,7 @@ pub fn run() {
             canary_engine::commands::canary_cancel_download,
             canary_engine::commands::canary_delete_model,
             get_audio_devices,
+            snapshot_audio_devices,
             trigger_microphone_permission,
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
@@ -1887,7 +1895,6 @@ pub fn run() {
             // OAuth localhost server
             auth_server::start_oauth_server,
             auth_server::get_pending_auth_code,
-            auth_server::get_pending_auth_tokens,
             // System settings commands
             #[cfg(target_os = "macos")]
             utils::open_system_settings,

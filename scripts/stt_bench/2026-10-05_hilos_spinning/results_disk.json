@@ -1,0 +1,62 @@
+[
+ {
+  "archivo": "encoder-model.int8.onnx",
+  "lecturas_sin_cache": [
+   {
+    "bytes": 652183999,
+    "s": 0.234,
+    "MB_s": 2654.0
+   },
+   {
+    "bytes": 652183999,
+    "s": 0.233,
+    "MB_s": 2671.0
+   },
+   {
+    "bytes": 652183999,
+    "s": 0.232,
+    "MB_s": 2678.0
+   }
+  ]
+ },
+ {
+  "archivo": "decoder_joint-model.int8.onnx",
+  "lecturas_sin_cache": [
+   {
+    "bytes": 18202004,
+    "s": 0.008,
+    "MB_s": 2234.0
+   },
+   {
+    "bytes": 18202004,
+    "s": 0.007,
+    "MB_s": 2337.0
+   },
+   {
+    "bytes": 18202004,
+    "s": 0.008,
+    "MB_s": 2254.0
+   }
+  ]
+ },
+ {
+  "archivo": "nemo128.onnx",
+  "lecturas_sin_cache": [
+   {
+    "bytes": 139764,
+    "s": 0.001,
+    "MB_s": 114.0
+   },
+   {
+    "bytes": 139764,
+    "s": 0.001,
+    "MB_s": 114.0
+   },
+   {
+    "bytes": 139764,
+    "s": 0.001,
+    "MB_s": 97.0
+   }
+  ]
+ }
+]
