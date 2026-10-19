@@ -3,7 +3,7 @@
 > Documento **interno** de Maity (producto/plataforma). Nada de lo que está aquí va al reporte del manager
 > (artifact "<título del artifact>"): ahí solo van conductas, competencias y acciones en lenguaje del cliente.
 > Corte: `<YYYY-MM-DD HH:MM>` CDMX. Horas en `America/Mexico_City`. Fuente: Supabase `maity.*` vía
-> `.claude/skills/piloto-analisis/queries.sql` (Q0–Q9) con los parámetros del encabezado.
+> `.claude/skills/piloto-analisis/queries.sql` (Q0–Q11b) con los parámetros del encabezado.
 
 ## Contexto que cambia la lectura
 
@@ -24,6 +24,22 @@ Universo: <N> conversaciones no descartadas · <h> h · <N personas> de <M>. Est
 <Evidencia con números y query de origen.> **Qué hacer:** Corto: … · Mediano: …
 
 (repetir)
+
+## Quién no graba y por qué (Q11 + Q11b)
+
+### Foto por persona (Q11)
+
+| Persona | Versión reportada (fecha) · instalada | Canal / autostart (último cambio) | Último arranque | Última salida | Sesión | Jornada configurada | Último motivo | Última conversación | Diagnóstico |
+|---|---|---|---|---|---|---|---|---|---|
+
+La versión es la última que la app reportó al correr (la Store puede haberla actualizado después). Arranque, salida, sesión, jornada y motivo existen desde 0.2.62; en versiones anteriores, la lectura vieja de SKILL.md.
+
+### Días hábiles por causa (Q11b)
+
+| Persona | Grabó | Grabó parcial | Causa dominante de los días sin grabar (días) | Otras causas (días) | Acción |
+|---|---|---|---|---|---|
+
+Días hábiles del periodo menos feriados. "Posible desinstalación" es una inferencia (≥7 días de silencio sin causa previa ni señal posterior), no un hecho: no hay evento de desinstalación. Si varias personas callan a la misma hora, es un evento de la empresa (anotarlo una vez).
 
 ## Lo que NO va al manager y por qué
 

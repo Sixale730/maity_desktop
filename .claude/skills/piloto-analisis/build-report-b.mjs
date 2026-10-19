@@ -170,8 +170,12 @@ function radar(p) {
   });
   return `<svg class="radar" viewBox="0 0 ${W} ${H}" role="img" aria-label="${attr(`${p.nombre}: cómo se ve contra cómo lo mide Maity, por competencia`)}">${g}</svg>`;
 }
+// Versión de Maity por persona (decisión del usuario 2026-09-23): es la última que la app REPORTÓ al
+// abrirse, no necesariamente la instalada — la tienda actualiza en segundo plano. Por eso va con fecha.
+const VER_TIP = 'Versión que Maity reportó la última vez que se abrió en su computadora. La tienda de Microsoft puede haberla actualizado después sin que se abra.';
 function personCard(p) {
-  const head = `<div class="top"><div><div class="name">${esc(p.nombre)}</div><div class="role">${esc(p.puesto)}</div></div></div>`;
+  const ver = p.version ? `<div class="ver" data-tip="${attr(VER_TIP)}">Maity ${esc(p.version)}${p.version_visto ? ` · ${esc(p.version_visto)}` : ''}</div>` : '';
+  const head = `<div class="top"><div><div class="name">${esc(p.nombre)}</div><div class="role">${esc(p.puesto)}</div>${ver}</div></div>`;
   const recs = Array.isArray(p.recomendaciones) && p.recomendaciones.length ? p.recomendaciones : (p.accion ? [p.accion] : []);
   const act = recs.length ? `<div class="act"><h4>Qué hacer</h4><ul class="plain">${recs.map(t => `<li>${esc(t)}</li>`).join('')}</ul></div>` : '';
   if (p.sin_analisis) {
